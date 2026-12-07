@@ -1,6 +1,6 @@
 """HTTP API. Creates runs, exposes the step log, and takes human approval decisions.
 
-    uvicorn orchestrator.api:app --reload
+uvicorn orchestrator.api:app --reload
 """
 
 from __future__ import annotations
@@ -110,7 +110,8 @@ class ApprovalOut(BaseModel):
 
 class ReplayRequest(BaseModel):
     from_step: int | None = Field(
-        default=None, description="Step seq to fork from; omit to continue from the latest checkpoint."
+        default=None,
+        description="Step seq to fork from; omit to continue from the latest checkpoint.",
     )
 
 

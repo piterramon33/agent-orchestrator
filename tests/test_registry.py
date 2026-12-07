@@ -49,6 +49,7 @@ def test_tool_errors_and_unknown_tools_become_error_results():
 
 def test_registration_rules():
     reg = make()
+
     def duplicate(args: EchoInput) -> str:
         """Same name as an existing tool."""
         return ""
@@ -71,7 +72,11 @@ def test_registration_rules():
 
 def test_builtin_tools(registry):
     assert registry.names() == [
-        "calculator", "current_time", "read_file", "send_email", "write_file"
+        "calculator",
+        "current_time",
+        "read_file",
+        "send_email",
+        "write_file",
     ]
     assert registry.requires_approval("send_email")
     assert not registry.requires_approval("write_file")

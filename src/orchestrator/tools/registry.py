@@ -42,7 +42,7 @@ class ToolSpec:
     risk: RiskLevel
 
     def to_anthropic(self) -> dict[str, Any]:
-        """Tool definition for the Messages API, with a strict (additionalProperties: false) schema."""
+        """Tool definition for the Messages API, with a strict schema (no extra properties)."""
         return {
             "name": self.name,
             "description": self.description,

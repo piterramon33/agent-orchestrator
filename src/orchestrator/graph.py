@@ -116,7 +116,9 @@ class NullStepLog:
 
 def _summarize_input(state: AgentState) -> dict[str, Any]:
     """What a node saw, minus the (large, already-logged) conversation."""
-    summary = {k: v for k, v in state.items() if k not in ("messages", "observations", "reflections")}
+    summary = {
+        k: v for k, v in state.items() if k not in ("messages", "observations", "reflections")
+    }
     summary["messages_count"] = len(state.get("messages", []))
     summary["observations_count"] = len(state.get("observations", []))
     return summary
@@ -131,13 +133,21 @@ def logged(name: str, fn: Callable[[AgentState], dict[str, Any]], log: StepLog):
             update = fn(state)
         except GraphInterrupt:
             log.record_step(
-                run_id, name, "interrupted", input=snapshot,
-                duration_ms=_ms(started), output={"pending_action": state.get("pending_action")},
+                run_id,
+                name,
+                "interrupted",
+                input=snapshot,
+                duration_ms=_ms(started),
+                output={"pending_action": state.get("pending_action")},
             )
             raise
         except Exception as exc:
             log.record_step(
-                run_id, name, "error", input=snapshot, duration_ms=_ms(started),
+                run_id,
+                name,
+                "error",
+                input=snapshot,
+                duration_ms=_ms(started),
                 error="".join(traceback.format_exception(exc)),
             )
             raise

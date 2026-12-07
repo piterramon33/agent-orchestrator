@@ -181,7 +181,9 @@ class RunStore:
 
     # -- approvals ----------------------------------------------------------------------------
 
-    def record_approval(self, run_id: str, request: dict[str, Any], decision: dict[str, Any]) -> None:
+    def record_approval(
+        self, run_id: str, request: dict[str, Any], decision: dict[str, Any]
+    ) -> None:
         with self.Session.begin() as s:
             s.add(
                 Approval(

@@ -82,10 +82,14 @@ class Orchestrator:
         if from_step is not None:
             step = self.store.get_step(run_id, from_step)
             if step is None or not step.checkpoint_id:
-                raise ValueError(f"step {from_step} of run {run_id} has no checkpoint to replay from")
+                raise ValueError(
+                    f"step {from_step} of run {run_id} has no checkpoint to replay from"
+                )
             checkpoint_id = step.checkpoint_id
         self.store.record_step(
-            run_id, "replay", "marker",
+            run_id,
+            "replay",
+            "marker",
             input={"from_step": from_step, "checkpoint_id": checkpoint_id},
         )
         self.store.update_run(run_id, error=None, final_answer=None, pending_approval=None)
