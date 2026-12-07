@@ -3,6 +3,10 @@
 A plan → act → reflect agent built on **LangGraph** and **Claude**, served with **FastAPI**, executed
 by **Celery** workers, with state in **Redis** and an audit/replay log in **Postgres**.
 
+![Demo: a run plans, calls a tool, pauses for human approval before sending an email, then finishes; the step log is printed at the end](docs/demo.gif)
+
+<sub>Real output of <code>python examples/demo.py</code>: the actual graph, tool registry, approval gate and step log, with Claude's replies scripted so it runs offline without an API key. Regenerate with <code>python scripts/make_demo_gif.py</code>.</sub>
+
 ```
             ┌──────────── replan ─────────────┐
             ▼                                 │
@@ -22,6 +26,14 @@ START ──► plan ──► act ──(no tool)──────────
 | 05 Step log + replay | Every node execution → a Postgres row (input, output/traceback, duration, checkpoint id); replay from any step | [`db.py`](src/orchestrator/db.py), [`runner.py`](src/orchestrator/runner.py), [`replay.py`](src/orchestrator/replay.py) |
 
 ## Quick start
+
+Try it offline first (no API key, Redis or Postgres):
+
+```bash
+pip install -e . && python examples/demo.py
+```
+
+Then the full stack:
 
 ```bash
 cp .env.example .env            # set ANTHROPIC_API_KEY
@@ -116,7 +128,7 @@ Example timeline (illustrative):
    3  execute  ok               1  6b-92ad01b7  calculator -> ok: 397.8
    4  reflect  ok            1544  6b-a3be12c8  continue - 17% of 2,340 is 397.8
    5  act      ok            2011  6b-b4cf23d9  call send_email({"to": "ops@example.com", ...
-   6  approve  interrupted      0               approved=None by None
+   6  approve  interrupted      0               waiting for approval: send_email
 ```
 
 `--retry` resumes from the checkpoint before the node that raised, so earlier steps (and their

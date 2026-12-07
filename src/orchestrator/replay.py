@@ -43,24 +43,32 @@ def render_timeline(store: RunStore, run_id: str) -> str:
     return "\n".join(lines)
 
 
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
 def _brief(node: str, output: dict) -> str:
     if node == "plan":
         return f"{len(output.get('plan', []))} steps (v{output.get('plan_version')})"
     if node == "act":
         action = output.get("pending_action")
         if action:
-            return f"call {action['tool']}({json.dumps(action['input'])[:50]})"
+            return f"call {action['tool']}({_clip(json.dumps(action['input']), 40)})"
         return "text reply"
     if node == "execute":
         obs = (output.get("observations") or [{}])[0]
         outcome = "ok" if obs.get("ok") else "ERROR"
-        return f"{obs.get('tool')} -> {outcome}: {str(obs.get('content'))[:50]}"
+        return f"{obs.get('tool')} -> {outcome}: {_clip(str(obs.get('content')), 50)}"
     if node == "reflect":
         refl = (output.get("reflections") or [{}])[0]
-        return f"{refl.get('decision')} - {str(refl.get('assessment'))[:60]}"
+        return f"{refl.get('decision')} - {_clip(str(refl.get('assessment')), 60)}"
     if node == "approve":
+        if "approval" not in output:  # interrupted: still waiting on a human
+            action = output.get("pending_action") or {}
+            return f"waiting for approval: {action.get('tool')}"
         appr = output.get("approval") or {}
-        return f"approved={appr.get('approved')} by {appr.get('reviewer')}"
+        verdict = "approved" if appr.get("approved") else "rejected"
+        return f"{verdict} by {appr.get('reviewer')}"
     return ""
 
 
