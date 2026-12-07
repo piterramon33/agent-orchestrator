@@ -154,3 +154,8 @@ URLs, workspace directory. Claude credentials: `ANTHROPIC_API_KEY`, or `ant auth
 development.
 
 > Python 3.11–3.14 (`langgraph-checkpoint-redis` does not support 3.15 yet). The Docker image uses 3.13.
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the checks CI runs,
+and the conventions for tools, graph changes and tests.

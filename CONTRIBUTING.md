@@ -1,0 +1,123 @@
+# Contributing
+
+Thanks for helping improve Agent Orchestrator. This guide covers local setup, the checks a change
+has to pass, and the conventions the codebase follows.
+
+## Setup
+
+Python 3.11 to 3.14 (`langgraph-checkpoint-redis` does not support 3.15 yet).
+
+```bash
+git clone https://github.com/piterramon33/agent-orchestrator.git
+cd agent-orchestrator
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+```
+
+You do not need an API key, Redis or Postgres for most work: the tests and the offline demo use a
+scripted model, SQLite and an in-memory checkpointer.
+
+```bash
+python examples/demo.py            # one full run, offline
+```
+
+For the full stack (API, worker, Redis 8, Postgres), use Docker:
+
+```bash
+cp .env.example .env               # set ANTHROPIC_API_KEY to talk to Claude
+docker compose up --build
+```
+
+## Checks
+
+CI runs these on every push and pull request. Run them before opening a PR:
+
+```bash
+ruff format src tests examples scripts
+ruff check src tests examples scripts
+pytest                                   # unit, graph, approval and API tests
+docker compose run --rm --build test     # the same, plus integration tests on Redis + Postgres
+```
+
+The integration tests are skipped unless `ORCH_INTEGRATION=1` is set, which the `test` service in
+`docker-compose.yml` does for you.
+
+## Where things live
+
+| Area | Files |
+|---|---|
+| Graph (plan / act / approve / execute / reflect) | `src/orchestrator/graph.py` |
+| Tools and their schemas | `src/orchestrator/tools/` |
+| Claude calls | `src/orchestrator/llm.py` |
+| Approval policy | `src/orchestrator/hitl.py` |
+| Runs, step log, approvals (Postgres) | `src/orchestrator/db.py` |
+| Driving a run, resume, replay | `src/orchestrator/runner.py` |
+| HTTP API / Celery tasks | `src/orchestrator/api.py`, `src/orchestrator/worker.py` |
+
+## Conventions
+
+**Tests use `ScriptedLLM`, never the real API.** Queue the responses the graph should receive
+(`ScriptedLLM.structured(...)`, `.tool_call(...)`, `.say(...)`) and assert on the step log and run
+status. A test that needs network access or an API key will not be merged.
+
+**Tools.** One function per tool, one Pydantic model as its only argument, a docstring that tells
+Claude when to use it, and an honest risk level:
+
+- `LOW`: read-only or trivially reversible;
+- `MEDIUM`: changes local state the user owns (files in the workspace);
+- `HIGH`: anything that leaves the system or is hard to undo (sending messages, payments,
+  deleting data). High-risk tools always stop for human approval.
+
+Raise `ToolError` for failures Claude should see and recover from; don't return error strings.
+Add a test for the schema, a valid call and at least one rejected input.
+
+**Graph changes.** Keep these properties, which the tests rely on:
+
+- `interrupt()` stays the first statement of the `approve` node: a resumed node re-runs from the
+  top, so nothing with side effects may come before it;
+- whether a call needs approval is decided by the registry's risk level, never by the model;
+- the act conversation in `messages` is append-only and stores Claude's content blocks verbatim
+  (thinking blocks included). Don't trim, reorder or rewrite earlier messages;
+- every node goes through `logged(...)`, so each execution becomes a step-log row.
+
+**Claude API.** Calls go through `ClaudeLLM` with the official `anthropic` SDK. The model
+(`claude-opus-5-5`) does not accept a forced `tool_choice`, sampling parameters or a thinking
+budget, so use structured outputs or `effort` instead.
+
+**Database.** Tables are created with `create_all`; there are no migrations yet. If you change a
+model in `db.py`, say so in the PR. Adding Alembic is a welcome contribution.
+
+**Demo GIF.** If you change what the demo prints, regenerate `docs/demo.gif`:
+
+```bash
+pip install pillow
+python scripts/make_demo_gif.py
+```
+
+## Pull requests
+
+1. Branch from `main` and keep the PR to one change.
+2. Write commit messages in the imperative ("Add retry to execute node"), with a body that explains
+   why when it isn't obvious.
+3. Make sure `ruff` and `pytest` pass, and add tests for new behaviour.
+4. Update the README when you change the API, configuration or setup.
+5. Never commit secrets: `.env` is git-ignored; put new settings in `.env.example` with a safe
+   default and read them through `config.py` (`ORCH_*` variables).
+
+## Reporting bugs
+
+Open an issue with what you ran, what you expected and what happened. For a failed run, the step
+timeline helps most:
+
+```bash
+orchestrator-replay <run_id>            # timeline
+orchestrator-replay <run_id> --show N   # full input/output/traceback of step N
+```
+
+Remove API keys, email addresses and other personal data before pasting output.
+
+## License
+
+By contributing, you agree that your contributions are licensed under the MIT License in
+[LICENSE](LICENSE).
