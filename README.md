@@ -1,0 +1,142 @@
+# Agent Orchestrator
+
+A plan → act → reflect agent built on **LangGraph** and **Claude**, served with **FastAPI**, executed
+by **Celery** workers, with state in **Redis** and an audit/replay log in **Postgres**.
+
+```
+            ┌──────────── replan ─────────────┐
+            ▼                                 │
+START ──► plan ──► act ──(no tool)──────────► reflect ──finish──► END
+                    │                          ▲  │
+                    ├─(low/medium risk)► execute ┘  └──continue──► act
+                    └─(high risk)─► approve ─┘
+                                  (interrupt: waits for a human)
+```
+
+| Step | What it does | Where |
+|---|---|---|
+| 01 Agent graph | `plan`, `act`, `reflect` nodes, plus `approve` and `execute` | [`graph.py`](src/orchestrator/graph.py) |
+| 02 Typed tools | One Pydantic model per tool → strict JSON schema for Claude + validation before running | [`tools/registry.py`](src/orchestrator/tools/registry.py), [`tools/builtin.py`](src/orchestrator/tools/builtin.py) |
+| 03 Redis memory | LangGraph `RedisSaver` checkpoints the full state after **every node**; reflect-node lessons are kept across runs | [`wiring.py`](src/orchestrator/wiring.py), [`memory.py`](src/orchestrator/memory.py) |
+| 04 Human in the loop | Tools registered as `RiskLevel.HIGH` pause the run (`interrupt()`) until approved, rejected or edited | [`hitl.py`](src/orchestrator/hitl.py), `approve` node |
+| 05 Step log + replay | Every node execution → a Postgres row (input, output/traceback, duration, checkpoint id); replay from any step | [`db.py`](src/orchestrator/db.py), [`runner.py`](src/orchestrator/runner.py), [`replay.py`](src/orchestrator/replay.py) |
+
+## Quick start
+
+```bash
+cp .env.example .env            # set ANTHROPIC_API_KEY
+docker compose up --build       # redis, postgres, api (:8000), worker
+```
+
+```bash
+# start a run
+curl -s localhost:8000/runs -H 'content-type: application/json' \
+  -d '{"goal": "Work out 17% of 2,340 and email the result to ops@example.com"}'
+
+# poll it: it will stop at awaiting_approval before send_email
+curl -s localhost:8000/runs/<run_id>
+
+# approve, reject (with a comment), or approve with edited arguments
+curl -s localhost:8000/runs/<run_id>/approval -H 'content-type: application/json' \
+  -d '{"approved": true, "reviewer": "alice"}'
+
+# the step log
+curl -s localhost:8000/runs/<run_id>/steps
+```
+
+Interactive API docs: http://localhost:8000/docs
+
+## API
+
+| Method | Path | |
+|---|---|---|
+| `POST` | `/runs` | `{goal, memory_namespace?}` → creates a run, queues it on Celery |
+| `GET` | `/runs/{id}` | status, final answer, pending approval request |
+| `GET` | `/runs/{id}/steps` | the step log |
+| `GET` | `/runs/{id}/approvals` | approval audit trail |
+| `POST` | `/runs/{id}/approval` | `{approved, reviewer?, comment?, edited_input?}` |
+| `POST` | `/runs/{id}/replay` | `{from_step?}`: fork after a step, or retry from the latest checkpoint |
+| `GET` | `/tools` | registered tools, risk levels and schemas |
+
+Run statuses: `queued` → `running` → `awaiting_approval` ⇄ `running` → `completed` | `max_iterations` | `failed`.
+
+## Adding a tool
+
+```python
+from pydantic import BaseModel, Field
+from orchestrator.tools import RiskLevel, ToolError
+
+class RefundInput(BaseModel):
+    order_id: str = Field(description="Order to refund.")
+    amount_cents: int
+
+@registry.register(risk=RiskLevel.HIGH)        # HIGH → always needs human approval
+def issue_refund(args: RefundInput) -> str:
+    """Refund part or all of an order."""
+    if args.amount_cents <= 0:
+        raise ToolError("amount must be positive")  # goes back to Claude as is_error
+    ...
+```
+
+The function's docstring is the tool description, its Pydantic model is the schema (sent with
+`strict: true`), and inputs are validated before the function is called. Whether a call needs
+approval comes from the registered risk level, not from the model. `ApprovalPolicy` takes a
+threshold if you also want approval for `MEDIUM` tools.
+
+## How the pieces fit
+
+- **Claude calls** ([`llm.py`](src/orchestrator/llm.py)): `claude-opus-5-5` on the Messages API with an
+  explicit `effort`. Plan and reflect use structured outputs; act uses strict tools with
+  `tool_choice: auto`, one call per turn. Server-side refusal fallbacks are on
+  (`fallbacks="default"`); a final refusal fails the run with a clear error. The act node's
+  conversation is kept append-only and verbatim (thinking blocks included) in the graph state.
+- **Redis**: graph checkpoints (`RedisSaver`, needs Redis 8+), cross-run memory notes, and the
+  Celery broker/result backend.
+- **Postgres**: `runs`, `steps`, `approvals`. Tables are created on startup
+  (`Base.metadata.create_all`); add Alembic before you change the schema in production.
+- **Celery**: `start_run`, `resume_run`, `replay_run`. A run paused for approval holds no worker;
+  the approval request goes into Postgres and the resume is a new task. Tasks are `acks_late`, so
+  a run on a crashed worker is redelivered and continues from its last checkpoint.
+
+## Debugging and replay
+
+```bash
+docker compose exec worker orchestrator-replay <run_id>              # timeline
+docker compose exec worker orchestrator-replay <run_id> --show 7     # full step 7 (input/output/traceback)
+docker compose exec worker orchestrator-replay <run_id> --retry      # failed run: re-run the failed node
+docker compose exec worker orchestrator-replay <run_id> --from-step 4  # fork after step 4
+```
+
+Example timeline (illustrative):
+
+```
+ seq  node     status          ms  checkpoint   detail
+   1  plan     ok            2140  6b-6f1c0d2a  2 steps (v1)
+   2  act      ok            1830  6b-81c9e3f4  call calculator({"expression": "2340 * 0.17"})
+   3  execute  ok               1  6b-92ad01b7  calculator -> ok: 397.8
+   4  reflect  ok            1544  6b-a3be12c8  continue - 17% of 2,340 is 397.8
+   5  act      ok            2011  6b-b4cf23d9  call send_email({"to": "ops@example.com", ...
+   6  approve  interrupted      0               approved=None by None
+```
+
+`--retry` resumes from the checkpoint before the node that raised, so earlier steps (and their
+Claude calls) are not repeated. `--from-step N` forks from the checkpoint written after step N;
+everything after it runs again. Approval decisions already recorded on that checkpoint are reused.
+
+## Tests
+
+```bash
+pip install -e ".[dev]" && pytest                      # unit + graph + HITL + API (scripted LLM, no key needed)
+docker compose run --rm --build test                   # same, plus integration tests on real Redis + Postgres
+```
+
+Tests use `ScriptedLLM`, so they make no API calls.
+
+## Configuration
+
+All settings are `ORCH_*` environment variables (see [`.env.example`](.env.example) and
+[`config.py`](src/orchestrator/config.py)): model, effort, max iterations, Redis/Postgres/Celery
+URLs, workspace directory. Claude credentials: `ANTHROPIC_API_KEY`, or `ant auth login` for local
+development.
+
+> Python 3.11–3.14 (`langgraph-checkpoint-redis` does not support 3.15 yet). The Docker image uses 3.13.

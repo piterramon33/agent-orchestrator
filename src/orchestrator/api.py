@@ -1,0 +1,201 @@
+"""HTTP API. Creates runs, exposes the step log, and takes human approval decisions.
+
+    uvicorn orchestrator.api:app --reload
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Protocol
+
+from fastapi import Depends, FastAPI, HTTPException, status
+from pydantic import BaseModel, Field
+
+from orchestrator.db import RunStore
+from orchestrator.hitl import ApprovalDecision
+from orchestrator.tools.registry import ToolRegistry
+
+# --- dispatch (Celery in production, inline in tests) ------------------------------------------
+
+
+class Dispatcher(Protocol):
+    def start(self, run_id: str) -> None: ...
+
+    def resume(self, run_id: str, decision: dict[str, Any]) -> None: ...
+
+    def replay(self, run_id: str, from_step: int | None) -> None: ...
+
+
+class CeleryDispatcher:
+    def start(self, run_id: str) -> None:
+        from orchestrator.worker import start_run
+
+        start_run.delay(run_id)
+
+    def resume(self, run_id: str, decision: dict[str, Any]) -> None:
+        from orchestrator.worker import resume_run
+
+        resume_run.delay(run_id, decision)
+
+    def replay(self, run_id: str, from_step: int | None) -> None:
+        from orchestrator.worker import replay_run
+
+        replay_run.delay(run_id, from_step)
+
+
+def get_dispatcher() -> Dispatcher:
+    return CeleryDispatcher()
+
+
+def get_store() -> RunStore:
+    from orchestrator.wiring import get_store as _get
+
+    return _get()
+
+
+def get_registry() -> ToolRegistry:
+    from orchestrator.wiring import get_registry as _get
+
+    return _get()
+
+
+# --- schemas -----------------------------------------------------------------------------------
+
+
+class RunCreate(BaseModel):
+    goal: str = Field(min_length=1, max_length=8000)
+    memory_namespace: str = Field(default="default", max_length=128)
+
+
+class RunOut(BaseModel):
+    id: str
+    goal: str
+    memory_namespace: str
+    status: str
+    final_answer: str | None
+    pending_approval: dict[str, Any] | None
+    error: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class StepOut(BaseModel):
+    seq: int
+    node: str
+    status: str
+    input: dict[str, Any] | None
+    output: dict[str, Any] | None
+    error: str | None
+    duration_ms: int | None
+    checkpoint_id: str | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ApprovalOut(BaseModel):
+    tool_use_id: str
+    tool: str
+    tool_input: dict[str, Any] | None
+    approved: bool
+    reviewer: str
+    comment: str
+    edited_input: dict[str, Any] | None
+    decided_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ReplayRequest(BaseModel):
+    from_step: int | None = Field(
+        default=None, description="Step seq to fork from; omit to continue from the latest checkpoint."
+    )
+
+
+# --- app ---------------------------------------------------------------------------------------
+
+app = FastAPI(title="Agent Orchestrator", version="0.1.0")
+
+
+def _run_or_404(store: RunStore, run_id: str):
+    run = store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"run {run_id} not found")
+    return run
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/tools")
+def list_tools(registry: ToolRegistry = Depends(get_registry)) -> list[dict[str, Any]]:
+    return registry.describe()
+
+
+@app.post("/runs", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
+def create_run(
+    body: RunCreate,
+    store: RunStore = Depends(get_store),
+    dispatcher: Dispatcher = Depends(get_dispatcher),
+):
+    run = store.create_run(body.goal, body.memory_namespace)
+    dispatcher.start(run.id)
+    return store.get_run(run.id)
+
+
+@app.get("/runs/{run_id}", response_model=RunOut)
+def get_run(run_id: str, store: RunStore = Depends(get_store)):
+    return _run_or_404(store, run_id)
+
+
+@app.get("/runs/{run_id}/steps", response_model=list[StepOut])
+def get_steps(run_id: str, store: RunStore = Depends(get_store)):
+    _run_or_404(store, run_id)
+    return store.list_steps(run_id)
+
+
+@app.get("/runs/{run_id}/approvals", response_model=list[ApprovalOut])
+def get_approvals(run_id: str, store: RunStore = Depends(get_store)):
+    _run_or_404(store, run_id)
+    return store.list_approvals(run_id)
+
+
+@app.post("/runs/{run_id}/approval", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
+def decide(
+    run_id: str,
+    decision: ApprovalDecision,
+    store: RunStore = Depends(get_store),
+    dispatcher: Dispatcher = Depends(get_dispatcher),
+):
+    run = _run_or_404(store, run_id)
+    if run.status != "awaiting_approval" or not run.pending_approval:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"run is {run.status}, not awaiting approval")
+    store.update_run(run_id, status="queued")
+    dispatcher.resume(run_id, decision.model_dump())
+    return store.get_run(run_id)
+
+
+@app.post("/runs/{run_id}/replay", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
+def replay(
+    run_id: str,
+    body: ReplayRequest,
+    store: RunStore = Depends(get_store),
+    dispatcher: Dispatcher = Depends(get_dispatcher),
+):
+    run = _run_or_404(store, run_id)
+    if run.status in ("queued", "running"):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"run is {run.status}")
+    if body.from_step is not None:
+        step = store.get_step(run_id, body.from_step)
+        if step is None or not step.checkpoint_id:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"step {body.from_step} has no checkpoint to replay from",
+            )
+    store.update_run(run_id, status="queued")
+    dispatcher.replay(run_id, body.from_step)
+    return store.get_run(run_id)
