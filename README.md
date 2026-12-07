@@ -1,5 +1,7 @@
 # Agent Orchestrator
 
+[![CI](https://github.com/piterramon33/agent-orchestrator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/piterramon33/agent-orchestrator/actions/workflows/ci.yml)
+
 A plan → act → reflect agent built on **LangGraph** and **Claude**, served with **FastAPI**, executed
 by **Celery** workers, with state in **Redis** and an audit/replay log in **Postgres**.
 
