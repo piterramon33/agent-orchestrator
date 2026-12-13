@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     workspace_dir: str = "./workspace"
     memory_ttl_seconds: int = 7 * 24 * 3600
 
+    # API auth: comma-separated "name:token" pairs, e.g. "alice:s3cret,bob:0ther".
+    # With none set the API refuses every request except /health, unless auth_disabled is true.
+    api_tokens: str = ""
+    auth_disabled: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -1,5 +1,7 @@
 """HTTP API. Creates runs, exposes the step log, and takes human approval decisions.
 
+Every route except /health needs `Authorization: Bearer <token>` (see auth.py).
+
 uvicorn orchestrator.api:app --reload
 """
 
@@ -8,9 +10,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Protocol
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
 
+from orchestrator.auth import get_principal
 from orchestrator.db import RunStore
 from orchestrator.hitl import ApprovalDecision
 from orchestrator.tools.registry import ToolRegistry
@@ -108,6 +111,16 @@ class ApprovalOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ApprovalBody(BaseModel):
+    """A reviewer's decision. Who decided comes from the bearer token, not from this body."""
+
+    approved: bool
+    comment: str = Field(default="", max_length=4000)
+    edited_input: dict[str, Any] | None = Field(
+        default=None, description="Optional replacement arguments for the tool call."
+    )
+
+
 class ReplayRequest(BaseModel):
     from_step: int | None = Field(
         default=None,
@@ -118,6 +131,7 @@ class ReplayRequest(BaseModel):
 # --- app ---------------------------------------------------------------------------------------
 
 app = FastAPI(title="Agent Orchestrator", version="0.1.0")
+api = APIRouter(dependencies=[Depends(get_principal)])  # everything here needs a token
 
 
 def _run_or_404(store: RunStore, run_id: str):
@@ -132,12 +146,12 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/tools")
+@api.get("/tools")
 def list_tools(registry: ToolRegistry = Depends(get_registry)) -> list[dict[str, Any]]:
     return registry.describe()
 
 
-@app.post("/runs", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
+@api.post("/runs", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
 def create_run(
     body: RunCreate,
     store: RunStore = Depends(get_store),
@@ -148,39 +162,41 @@ def create_run(
     return store.get_run(run.id)
 
 
-@app.get("/runs/{run_id}", response_model=RunOut)
+@api.get("/runs/{run_id}", response_model=RunOut)
 def get_run(run_id: str, store: RunStore = Depends(get_store)):
     return _run_or_404(store, run_id)
 
 
-@app.get("/runs/{run_id}/steps", response_model=list[StepOut])
+@api.get("/runs/{run_id}/steps", response_model=list[StepOut])
 def get_steps(run_id: str, store: RunStore = Depends(get_store)):
     _run_or_404(store, run_id)
     return store.list_steps(run_id)
 
 
-@app.get("/runs/{run_id}/approvals", response_model=list[ApprovalOut])
+@api.get("/runs/{run_id}/approvals", response_model=list[ApprovalOut])
 def get_approvals(run_id: str, store: RunStore = Depends(get_store)):
     _run_or_404(store, run_id)
     return store.list_approvals(run_id)
 
 
-@app.post("/runs/{run_id}/approval", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
+@api.post("/runs/{run_id}/approval", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
 def decide(
     run_id: str,
-    decision: ApprovalDecision,
+    body: ApprovalBody,
+    principal: str = Depends(get_principal),
     store: RunStore = Depends(get_store),
     dispatcher: Dispatcher = Depends(get_dispatcher),
 ):
     run = _run_or_404(store, run_id)
     if run.status != "awaiting_approval" or not run.pending_approval:
         raise HTTPException(status.HTTP_409_CONFLICT, f"run is {run.status}, not awaiting approval")
+    decision = ApprovalDecision(reviewer=principal, **body.model_dump())
     store.update_run(run_id, status="queued")
     dispatcher.resume(run_id, decision.model_dump())
     return store.get_run(run_id)
 
 
-@app.post("/runs/{run_id}/replay", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
+@api.post("/runs/{run_id}/replay", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
 def replay(
     run_id: str,
     body: ReplayRequest,
@@ -200,3 +216,6 @@ def replay(
     store.update_run(run_id, status="queued")
     dispatcher.replay(run_id, body.from_step)
     return store.get_run(run_id)
+
+
+app.include_router(api)

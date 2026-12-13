@@ -38,24 +38,32 @@ pip install -e . && python examples/demo.py
 Then the full stack:
 
 ```bash
-cp .env.example .env            # set ANTHROPIC_API_KEY
+cp .env.example .env            # set ANTHROPIC_API_KEY and ORCH_API_TOKENS
 docker compose up --build       # redis, postgres, api (:8000), worker
 ```
 
+To try one run against the real Claude API without Docker, put your key in `.env` and run
+`python examples/demo.py --live` (a handful of calls; pass `--goal "..."` for your own goal).
+
+Every endpoint except `/health` needs a bearer token from `ORCH_API_TOKENS`
+(`name:token` pairs). The token's name is what the approval log records as the reviewer.
+
 ```bash
+TOKEN=...   # alice's token from ORCH_API_TOKENS
+
 # start a run
-curl -s localhost:8000/runs -H 'content-type: application/json' \
+curl -s localhost:8000/runs -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"goal": "Work out 17% of 2,340 and email the result to ops@example.com"}'
 
 # poll it: it will stop at awaiting_approval before send_email
-curl -s localhost:8000/runs/<run_id>
+curl -s localhost:8000/runs/<run_id> -H "authorization: Bearer $TOKEN"
 
 # approve, reject (with a comment), or approve with edited arguments
-curl -s localhost:8000/runs/<run_id>/approval -H 'content-type: application/json' \
-  -d '{"approved": true, "reviewer": "alice"}'
+curl -s localhost:8000/runs/<run_id>/approval -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' -d '{"approved": true}'
 
 # the step log
-curl -s localhost:8000/runs/<run_id>/steps
+curl -s localhost:8000/runs/<run_id>/steps -H "authorization: Bearer $TOKEN"
 ```
 
 Interactive API docs: http://localhost:8000/docs
@@ -68,7 +76,7 @@ Interactive API docs: http://localhost:8000/docs
 | `GET` | `/runs/{id}` | status, final answer, pending approval request |
 | `GET` | `/runs/{id}/steps` | the step log |
 | `GET` | `/runs/{id}/approvals` | approval audit trail |
-| `POST` | `/runs/{id}/approval` | `{approved, reviewer?, comment?, edited_input?}` |
+| `POST` | `/runs/{id}/approval` | `{approved, comment?, edited_input?}`; the reviewer is the token's name |
 | `POST` | `/runs/{id}/replay` | `{from_step?}`: fork after a step, or retry from the latest checkpoint |
 | `GET` | `/tools` | registered tools, risk levels and schemas |
 
