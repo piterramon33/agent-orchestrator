@@ -168,8 +168,9 @@ def main() -> int:
     else:
         print(f"\n{outcome.status}: {outcome.final_answer}\n")
     print("step log:")
-    timeline = render_timeline(store, run.id).splitlines()
-    print("\n".join(line for line in timeline[3:] if line and not line.startswith("answer")))
+    # The answer was printed above; drop the timeline's own (possibly multi-line) answer section.
+    timeline = render_timeline(store, run.id).split("\nanswer: ")[0].splitlines()
+    print("\n".join(line for line in timeline[3:] if line))
     return 0
 
 
