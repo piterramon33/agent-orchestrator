@@ -4,24 +4,59 @@ A run's LangGraph `thread_id` is its run id, so every checkpoint for the run liv
 Redis. The runner never blocks waiting for a human: when the graph pauses at the approval node
 it records the request, marks the run `awaiting_approval` and returns. `resume()` - triggered by
 the API, in a fresh Celery task - continues from the same checkpoint.
+
+Every status change is a compare-and-set (`RunStore.transition`), so a late worker never
+overwrites a cancellation or an expiry. Entry points are safe to run again: Celery redelivers a
+task whose worker died (acks_late), and the retry continues from the latest checkpoint instead
+of starting over.
+
+Run statuses:
+    queued -> running -> awaiting_approval -> queued -> running -> ... -> completed
+    plus: max_iterations, failed, budget_exceeded, expired (approval window passed),
+          cancelling (cancel requested while a worker is mid-run) -> cancelled
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from langgraph.types import Command
 
 from orchestrator.db import RunStore
-from orchestrator.graph import initial_state
+from orchestrator.graph import BudgetExceeded, initial_state
 from orchestrator.hitl import ApprovalDecision
 from orchestrator.notify import Notifier
 
 log = logging.getLogger(__name__)
 
-TERMINAL = {"completed", "max_iterations", "failed"}
+TERMINAL = {"completed", "max_iterations", "failed", "budget_exceeded", "cancelled", "expired"}
+ACTIVE = {"running", "cancelling"}
+ALL_STATUSES = TERMINAL | ACTIVE | {"queued", "awaiting_approval"}
+# A task may (re)enter a run that is queued, or one left `running` by a worker that died.
+ENTERABLE = {"queued", "running"}
+
+
+def cancel_run(store: RunStore, run_id: str, by: str = "") -> str:
+    """Cancel a run; returns its new status. Needs only the database, not a worker.
+
+    A queued or paused run is cancelled at once. A run a worker is executing becomes
+    `cancelling` and stops at the next step boundary (the step in flight finishes first).
+    """
+    reason = f"cancelled by {by}" if by else "cancelled"
+    if store.transition(run_id, {"queued", "awaiting_approval"}, status="cancelled", error=reason):
+        store.record_step(run_id, "cancel", "marker", input={"by": by})
+        return "cancelled"
+    if store.transition(run_id, {"running"}, status="cancelling", error=reason):
+        return "cancelling"
+    run = store.get_run(run_id)
+    if run is None:
+        raise KeyError(run_id)
+    if run.status == "cancelling":
+        return "cancelling"
+    raise ValueError(f"run is {run.status} and cannot be cancelled")
 
 
 @dataclass
@@ -40,11 +75,13 @@ class Orchestrator:
         store: RunStore,
         max_iterations: int = 12,
         notifier: Notifier | None = None,
+        approval_ttl_seconds: int = 0,
     ) -> None:
         self.graph = graph
         self.store = store
         self.max_iterations = max_iterations
         self.notifier = notifier
+        self.approval_ttl_seconds = approval_ttl_seconds
 
     @staticmethod
     def config(run_id: str, checkpoint_id: str | None = None) -> dict[str, Any]:
@@ -60,19 +97,43 @@ class Orchestrator:
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(run_id)
-        state = initial_state(run_id, run.goal, run.memory_namespace, self.max_iterations)
-        return self._drive(run_id, state, self.config(run_id))
+        if not self.store.transition(run_id, ENTERABLE, status="running", error=None):
+            return self._current(run_id)  # cancelled, or another task already moved it on
+        if self._has_checkpoint(run_id):
+            graph_input = None  # a retried task: carry on from the latest checkpoint
+        else:
+            graph_input = initial_state(run_id, run.goal, run.memory_namespace, self.max_iterations)
+        return self._drive(run_id, graph_input, self.config(run_id))
 
     def resume(self, run_id: str, decision: dict[str, Any]) -> RunOutcome:
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(run_id)
-        if not run.pending_approval:
+        if run.status not in {"awaiting_approval"} | ENTERABLE:
+            if run.status in TERMINAL:
+                return self._current(run_id)  # expired or cancelled while the task was queued
+            raise ValueError(f"run {run_id} is {run.status}, not waiting for approval")
+        request = run.pending_approval or self._pending_interrupt(run_id)
+        if request is None and (
+            run.status == "awaiting_approval" or not self._has_checkpoint(run_id)
+        ):
+            # Nothing to answer and nothing to continue from: this run never paused.
             raise ValueError(f"run {run_id} is not waiting for approval")
         checked = ApprovalDecision.model_validate(decision).model_dump()
-        self.store.record_approval(run_id, run.pending_approval, checked)
-        self.store.update_run(run_id, pending_approval=None)
-        return self._drive(run_id, Command(resume=checked), self.config(run_id))
+        if not self.store.transition(
+            run_id,
+            {"awaiting_approval"} | ENTERABLE,
+            status="running",
+            pending_approval=None,
+            approval_expires_at=None,
+            error=None,
+        ):
+            return self._current(run_id)
+        if request is not None:
+            self.store.record_approval(run_id, request, checked)  # once, even on a retry
+        # A retry after the decision was already applied has no interrupt left to answer.
+        graph_input = Command(resume=checked) if self._pending_interrupt(run_id) else None
+        return self._drive(run_id, graph_input, self.config(run_id))
 
     def replay(self, run_id: str, from_step: int | None = None) -> RunOutcome:
         """Re-execute a run from a logged step.
@@ -82,7 +143,8 @@ class Orchestrator:
           recover after fixing a bug or an outage.
         * `from_step=n`    - fork from the checkpoint written right after step n; every node
           after it runs again. Interrupts that were already answered on that checkpoint reuse
-          the recorded decision.
+          the recorded decision, and approved tool calls that already ran are not repeated:
+          their recorded result is reused (see the tool ledger in graph.py).
         """
         if self.store.get_run(run_id) is None:
             raise KeyError(run_id)
@@ -94,14 +156,27 @@ class Orchestrator:
                     f"step {from_step} of run {run_id} has no checkpoint to replay from"
                 )
             checkpoint_id = step.checkpoint_id
+        if not self.store.transition(
+            run_id,
+            ALL_STATUSES - ACTIVE,
+            status="running",
+            error=None,
+            final_answer=None,
+            pending_approval=None,
+            approval_expires_at=None,
+        ):
+            return self._current(run_id)
         self.store.record_step(
             run_id,
             "replay",
             "marker",
             input={"from_step": from_step, "checkpoint_id": checkpoint_id},
         )
-        self.store.update_run(run_id, error=None, final_answer=None, pending_approval=None)
         return self._drive(run_id, None, self.config(run_id, checkpoint_id))
+
+    def cancel(self, run_id: str, by: str = "") -> RunOutcome:
+        cancel_run(self.store, run_id, by)
+        return self._current(run_id)
 
     def history(self, run_id: str) -> list[dict[str, Any]]:
         """Checkpoint timeline from Redis (newest first): what replay can fork from."""
@@ -120,7 +195,6 @@ class Orchestrator:
     # -- core loop ------------------------------------------------------------------------------
 
     def _drive(self, run_id: str, graph_input: Any, config: dict[str, Any]) -> RunOutcome:
-        self.store.update_run(run_id, status="running", error=None)
         thread_config = self.config(run_id)
         try:
             for chunk in self.graph.stream(
@@ -133,17 +207,35 @@ class Orchestrator:
                     self.store.attach_checkpoint(
                         run_id, node, latest.config["configurable"]["checkpoint_id"]
                     )
+                if self._cancel_requested(run_id):
+                    return self._finish_cancel(run_id)
+        except BudgetExceeded as exc:
+            message = str(exc)
+            if self.store.transition(run_id, {"running"}, status="budget_exceeded", error=message):
+                return RunOutcome(run_id, "budget_exceeded", error=message)
+            return self._settle_after_cancel(run_id)
         except Exception as exc:  # the step log already holds the traceback
             log.exception("run %s failed", run_id)
             message = f"{type(exc).__name__}: {exc}"
-            self.store.update_run(run_id, status="failed", error=message)
-            return RunOutcome(run_id, "failed", error=message)
+            if self.store.transition(run_id, {"running"}, status="failed", error=message):
+                return RunOutcome(run_id, "failed", error=message)
+            return self._settle_after_cancel(run_id)
 
         snapshot = self.graph.get_state(thread_config)
         interrupts = [i for task in snapshot.tasks for i in task.interrupts]
         if interrupts:
             request = interrupts[0].value
-            self.store.update_run(run_id, status="awaiting_approval", pending_approval=request)
+            expires = None
+            if self.approval_ttl_seconds > 0:
+                expires = datetime.now(UTC) + timedelta(seconds=self.approval_ttl_seconds)
+            if not self.store.transition(
+                run_id,
+                {"running"},
+                status="awaiting_approval",
+                pending_approval=request,
+                approval_expires_at=expires,
+            ):
+                return self._settle_after_cancel(run_id)
             self._notify(run_id, request)
             return RunOutcome(run_id, "awaiting_approval", pending_approval=request)
 
@@ -151,8 +243,39 @@ class Orchestrator:
         status = values.get("status", "completed")
         if status not in TERMINAL:
             status = "completed"
-        self.store.update_run(run_id, status=status, final_answer=values.get("final_answer"))
-        return RunOutcome(run_id, status, final_answer=values.get("final_answer"))
+        answer = values.get("final_answer")
+        if not self.store.transition(run_id, {"running"}, status=status, final_answer=answer):
+            return self._settle_after_cancel(run_id)
+        return RunOutcome(run_id, status, final_answer=answer)
+
+    # -- helpers --------------------------------------------------------------------------------
+
+    def _current(self, run_id: str) -> RunOutcome:
+        run = self.store.get_run(run_id)
+        return RunOutcome(run_id, run.status, run.final_answer, run.pending_approval, run.error)
+
+    def _has_checkpoint(self, run_id: str) -> bool:
+        return bool(self.graph.get_state(self.config(run_id)).values)
+
+    def _pending_interrupt(self, run_id: str) -> dict[str, Any] | None:
+        snapshot = self.graph.get_state(self.config(run_id))
+        interrupts = [i for task in snapshot.tasks for i in task.interrupts]
+        return interrupts[0].value if interrupts else None
+
+    def _cancel_requested(self, run_id: str) -> bool:
+        run = self.store.get_run(run_id)
+        return run is not None and run.status in {"cancelling", "cancelled"}
+
+    def _finish_cancel(self, run_id: str) -> RunOutcome:
+        if self.store.transition(run_id, {"cancelling"}, status="cancelled"):
+            self.store.record_step(run_id, "cancel", "marker", input={"stopped": "between steps"})
+        return self._current(run_id)
+
+    def _settle_after_cancel(self, run_id: str) -> RunOutcome:
+        """The run left `running` under us: the only way is a cancel request."""
+        if self._cancel_requested(run_id):
+            return self._finish_cancel(run_id)
+        return self._current(run_id)
 
     def _notify(self, run_id: str, request: dict[str, Any]) -> None:
         if self.notifier is None:

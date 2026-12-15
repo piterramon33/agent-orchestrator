@@ -45,22 +45,30 @@ docker compose up --build       # redis, postgres, api (:8000), worker
 To try one run against the real Claude API without Docker, put your key in `.env` and run
 `python examples/demo.py --live` (a handful of calls; pass `--goal "..."` for your own goal).
 
-Every endpoint except `/health` needs a bearer token from `ORCH_API_TOKENS`
-(`name:token` pairs). The token's name is what the approval log records as the reviewer.
+Every endpoint except `/health` needs a bearer token from `ORCH_API_TOKENS`. Entries are
+`name:token` or `name:token:roles`. The roles are `submit` (start, cancel and replay runs) and
+`approve` (decide approvals); join both with `+`, and a token with no roles gets both. The token's
+name is what the approval log records as the reviewer. Nobody can approve a run they started, so
+you need at least two names, for example `alice:<token>:submit,bob:<token>:approve`. A
+one-person setup can set `ORCH_ALLOW_SELF_APPROVAL=true` instead.
 
 ```bash
-TOKEN=...   # alice's token from ORCH_API_TOKENS
+ALICE=...   # alice's token (submit)
+BOB=...     # bob's token (approve)
 
 # start a run
-curl -s localhost:8000/runs -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+curl -s localhost:8000/runs -H "authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"goal": "Work out 17% of 2,340 and email the result to ops@example.com"}'
 
 # poll it: it will stop at awaiting_approval before send_email
-curl -s localhost:8000/runs/<run_id> -H "authorization: Bearer $TOKEN"
+curl -s localhost:8000/runs/<run_id> -H "authorization: Bearer $ALICE"
 
-# approve, reject (with a comment), or approve with edited arguments
-curl -s localhost:8000/runs/<run_id>/approval -H "authorization: Bearer $TOKEN" \
+# bob approves, rejects (with a comment), or approves with edited arguments
+curl -s localhost:8000/runs/<run_id>/approval -H "authorization: Bearer $BOB" \
   -H 'content-type: application/json' -d '{"approved": true}'
+
+# or stop it
+curl -s -X POST localhost:8000/runs/<run_id>/cancel -H "authorization: Bearer $ALICE"
 
 # the step log
 curl -s localhost:8000/runs/<run_id>/steps -H "authorization: Bearer $TOKEN"
@@ -91,12 +99,29 @@ from you. A failing webhook is logged and never blocks the run; the queue is alw
 | `GET` | `/runs/{id}` | status, final answer, pending approval request |
 | `GET` | `/runs/{id}/steps` | the step log |
 | `GET` | `/runs/{id}/approvals` | approval audit trail |
-| `POST` | `/runs/{id}/approval` | `{approved, comment?, edited_input?}`; the reviewer is the token's name |
+| `POST` | `/runs/{id}/approval` | `{approved, comment?, edited_input?}`; `approve` role, and not on your own run |
+| `POST` | `/runs/{id}/cancel` | a queued or paused run stops at once, a running one at its next step |
 | `POST` | `/runs/{id}/replay` | `{from_step?}`: fork after a step, or retry from the latest checkpoint |
 | `GET` | `/tools` | registered tools, risk levels and schemas |
 | `GET` | `/review` | reviewer page (the page is public; everything it does needs a token) |
 
 Run statuses: `queued` → `running` → `awaiting_approval` ⇄ `running` → `completed` | `max_iterations` | `failed`.
+Also `budget_exceeded`, `expired` (nobody decided in time), and `cancelling` → `cancelled`.
+
+### Safety limits
+
+- **Approvals expire.** A pending approval lasts `ORCH_APPROVAL_TTL_SECONDS` (24 hours by
+  default). After that the run is `expired` and the action never runs.
+- **High-risk tools run at most once.** Before an approved tool runs, the worker records the
+  call in the `tool_executions` table. A retried task or a replay reuses the recorded result
+  instead of running the tool again. If an earlier attempt started but never recorded a result
+  (the worker died mid-call), the tool is not run again; Claude is told the outcome is unknown
+  and a human has to check.
+- **Token budget.** Every Claude call's token usage is saved on the run, per model
+  (`GET /runs/{id}` shows `usage` and `tokens_used`). Once a run reaches
+  `ORCH_RUN_TOKEN_BUDGET` tokens (2,000,000 by default), it stops as `budget_exceeded`.
+- **Status changes are atomic.** Two approvals at once queue one resume, and a worker that
+  finishes late never overwrites a cancellation or an expiry.
 
 ## Adding a tool
 
@@ -130,8 +155,9 @@ threshold if you also want approval for `MEDIUM` tools.
   conversation is kept append-only and verbatim (thinking blocks included) in the graph state.
 - **Redis**: graph checkpoints (`RedisSaver`, needs Redis 8+), cross-run memory notes, and the
   Celery broker/result backend.
-- **Postgres**: `runs`, `steps`, `approvals`. Tables are created on startup
-  (`Base.metadata.create_all`); add Alembic before you change the schema in production.
+- **Postgres**: `runs`, `steps`, `approvals`, `tool_executions`. Every API and worker process
+  applies the Alembic migrations on startup (one at a time, under an advisory lock). A database
+  created before migrations existed is adopted as it is, and its rows are kept.
 - **Celery**: `start_run`, `resume_run`, `replay_run`. A run paused for approval holds no worker;
   the approval request goes into Postgres and the resume is a new task. Tasks are `acks_late`, so
   a run on a crashed worker is redelivered and continues from its last checkpoint.
@@ -173,8 +199,8 @@ Tests use `ScriptedLLM`, so they make no API calls.
 ## Configuration
 
 All settings are `ORCH_*` environment variables (see [`.env.example`](.env.example) and
-[`config.py`](src/orchestrator/config.py)): model, effort, max iterations, Redis/Postgres/Celery
-URLs, workspace directory. Claude credentials: `ANTHROPIC_API_KEY`, or `ant auth login` for local
+[`config.py`](src/orchestrator/config.py)): model, effort, max iterations, API tokens, approval
+expiry, token budget, Redis/Postgres/Celery URLs, workspace directory. Claude credentials: `ANTHROPIC_API_KEY`, or `ant auth login` for local
 development.
 
 > Python 3.11–3.14 (`langgraph-checkpoint-redis` does not support 3.15 yet). The Docker image uses 3.13.

@@ -53,8 +53,11 @@
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; font-size: 13px; }
   td.goalcell { overflow-wrap: anywhere; }
-  .st-completed { color: var(--ok); } .st-failed { color: var(--bad); }
+  .st-completed { color: var(--ok); }
+  .st-failed, .st-budget_exceeded, .st-expired { color: var(--bad); }
+  .st-cancelled, .st-cancelling, .st-max_iterations { color: var(--muted); }
   .st-awaiting_approval { color: var(--warn); font-weight: 600; }
+  .actions .cancel { margin-left: auto; }
   .hidden { display: none; }
 </style>
 </head>
@@ -176,14 +179,16 @@ function card(run) {
   const approve = el("button", { class: "approve", type: "button", text: "Approve" });
   const reject = el("button", { class: "reject", type: "button", text: "Reject" });
   const edit = el("button", { type: "button", text: "Edit arguments" });
-  const buttons = [approve, reject, edit];
+  const cancel = el("button", { class: "cancel", type: "button", text: "Cancel run" });
+  const buttons = [approve, reject, edit, cancel];
 
-  const decide = async (body) => {
+  // POST to the run, then drop just this card, so comments typed on other cards are kept.
+  const act = async (path, body, done) => {
     buttons.forEach((b) => (b.disabled = true));
     try {
-      await call(`/runs/${encodeURIComponent(run.id)}/approval`, { method: "POST", body: JSON.stringify(body) });
-      setStatus(body.approved ? "Approved. The run is resuming." : "Rejected. The run is resuming without the action.");
-      node.remove();  // drop just this card, so comments typed on other cards are kept
+      await call(`/runs/${encodeURIComponent(run.id)}/${path}`, { method: "POST", body: JSON.stringify(body) });
+      setStatus(done);
+      node.remove();
       if (!document.querySelector("#queue .card")) {
         $("queue").replaceChildren(el("div", { class: "empty", text: "Nothing is waiting for approval." }));
       }
@@ -193,6 +198,13 @@ function card(run) {
       buttons.forEach((b) => (b.disabled = false));
     }
   };
+  const decide = (body) => act("approval", body,
+    body.approved ? "Approved. The run is resuming." : "Rejected. The run is resuming without the action.");
+
+  cancel.addEventListener("click", () => {
+    if (!confirm("Cancel this run? The action will not run and the run cannot be resumed.")) return;
+    act("cancel", {}, "Run cancelled.");
+  });
 
   approve.addEventListener("click", () => {
     const body = { approved: true, comment: comment.value.trim() };
@@ -221,13 +233,18 @@ function card(run) {
     el("div", { class: "row" },
       el("span", { class: "tool", text: String(req.tool || "?") }),
       el("span", { class: `badge risk-${risk}`, text: `${risk} risk` }),
-      el("span", { class: "meta", text: `run ${run.id.slice(0, 8)} · waiting since ${new Date(run.updated_at).toLocaleString()}` }),
+      el("span", { class: "meta", text: [
+        `run ${run.id.slice(0, 8)}`,
+        run.created_by ? `started by ${run.created_by}` : "",
+        `waiting since ${new Date(run.updated_at).toLocaleString()}`,
+        run.approval_expires_at ? `expires ${new Date(run.approval_expires_at).toLocaleString()}` : "",
+      ].filter(Boolean).join(" · ") }),
     ),
     req.rationale ? el("div", { class: "why", text: req.rationale }) : "",
     el("pre", { text: argsText }),
     comment,
     editPanel,
-    el("div", { class: "row actions" }, approve, reject, edit),
+    el("div", { class: "row actions" }, approve, reject, edit, cancel),
   );
   return node;
 }
@@ -237,7 +254,7 @@ function renderRecent(runs) {
   body.replaceChildren();
   for (const run of runs) {
     body.append(el("tr", {},
-      el("td", { class: `st-${run.status}`, text: run.status.replace("_", " ") }),
+      el("td", { class: `st-${run.status}`, text: run.status.replaceAll("_", " ") }),
       el("td", { class: "goalcell", text: run.goal }),
       el("td", { class: "meta", text: new Date(run.updated_at).toLocaleString() }),
     ));

@@ -8,6 +8,7 @@ checkpoint written right after it - the id you pass to replay.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,12 +19,15 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     func,
     select,
+    update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 JSONType = JSON().with_variant(JSONB(), "postgresql")
@@ -51,6 +55,17 @@ class Run(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, onupdate=_now
     )
+    # added in migration 0002
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    approval_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # {model: {"input_tokens": n, "output_tokens": n, "cache_read_input_tokens": n, ...}}
+    usage: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+
+    @property
+    def tokens_used(self) -> int:
+        return total_tokens(self.usage)
 
 
 class Step(Base):
@@ -84,6 +99,39 @@ class Approval(Base):
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
+class ToolExecution(Base):
+    """Ledger of approval-gated tool calls, so a crash or a retry never runs one twice."""
+
+    __tablename__ = "tool_executions"
+    __table_args__ = (
+        UniqueConstraint("run_id", "tool_use_id", name="uq_tool_executions_run_id_tool_use_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
+    tool_use_id: Mapped[str] = mapped_column(String(128))
+    tool: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(16))  # started | done
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+USAGE_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+
+
+def total_tokens(usage: dict[str, Any] | None) -> int:
+    """Every token billed for the run, across models (cache reads included)."""
+    return sum(
+        int(counts.get(field) or 0) for counts in (usage or {}).values() for field in USAGE_FIELDS
+    )
+
+
 def make_engine(url: str) -> Engine:
     kwargs: dict[str, Any] = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
@@ -106,12 +154,25 @@ class RunStore:
         return store
 
     def create_schema(self) -> None:
-        Base.metadata.create_all(self.engine)
+        """Postgres goes through the migrations; SQLite (tests, the demo) is built directly."""
+        if self.engine.dialect.name == "sqlite":
+            Base.metadata.create_all(self.engine)
+        else:
+            from orchestrator.migrate import migrate
+
+            migrate(self.engine)
 
     # -- runs ---------------------------------------------------------------------------------
 
-    def create_run(self, goal: str, memory_namespace: str = "default") -> Run:
-        run = Run(id=str(uuid.uuid4()), goal=goal, memory_namespace=memory_namespace)
+    def create_run(
+        self, goal: str, memory_namespace: str = "default", created_by: str | None = None
+    ) -> Run:
+        run = Run(
+            id=str(uuid.uuid4()),
+            goal=goal,
+            memory_namespace=memory_namespace,
+            created_by=created_by,
+        )
         with self.Session.begin() as s:
             s.add(run)
         return run
@@ -126,6 +187,92 @@ class RunStore:
             query = query.where(Run.status == status)
         with self.Session() as s:
             return list(s.scalars(query))
+
+    def transition(self, run_id: str, allowed: Iterable[str], **fields: Any) -> bool:
+        """Atomically update a run only if its status is one of `allowed`.
+
+        Every status change goes through here, so two workers, or a worker and an API call,
+        can never both win: e.g. two simultaneous approvals queue one resume, and a run that
+        was cancelled is not flipped back to running by a worker that finishes late.
+        """
+        allowed = list(allowed)
+        stmt = (
+            update(Run)
+            .where(Run.id == run_id, Run.status.in_(allowed))
+            .values(**fields, updated_at=_now())
+        )
+        with self.Session.begin() as s:
+            return s.execute(stmt).rowcount == 1
+
+    def expire_overdue(self, now: datetime | None = None) -> int:
+        """Expire runs whose approval window has passed. Returns how many it expired."""
+        now = now or _now()
+        stmt = (
+            update(Run)
+            .where(
+                Run.status == "awaiting_approval",
+                Run.approval_expires_at.is_not(None),
+                Run.approval_expires_at <= now,
+            )
+            .values(status="expired", error="approval window expired", updated_at=now)
+        )
+        with self.Session.begin() as s:
+            return s.execute(stmt).rowcount
+
+    def add_usage(self, run_id: str, model: str, usage: dict[str, Any]) -> int:
+        """Add one Claude call's token counts to the run; returns the run's new total."""
+        with self.Session.begin() as s:
+            run = s.get(Run, run_id, with_for_update=True)
+            if run is None:
+                return 0
+            totals = {m: dict(c) for m, c in (run.usage or {}).items()}
+            counts = totals.setdefault(model or "unknown", {})
+            for field in USAGE_FIELDS:
+                counts[field] = int(counts.get(field) or 0) + int(usage.get(field) or 0)
+            run.usage = totals
+            return total_tokens(totals)
+
+    def tokens_used(self, run_id: str) -> int:
+        run = self.get_run(run_id)
+        return run.tokens_used if run else 0
+
+    # -- tool execution ledger ----------------------------------------------------------------
+
+    def begin_tool_execution(
+        self, run_id: str, tool_use_id: str, tool: str
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Claim a tool call before running it.
+
+        Returns ("new", None) the first time; ("done", result) if it already ran; ("started",
+        None) if an earlier attempt claimed it but never recorded a result (outcome unknown).
+        """
+        try:
+            with self.Session.begin() as s:
+                s.add(
+                    ToolExecution(
+                        run_id=run_id, tool_use_id=tool_use_id, tool=tool, status="started"
+                    )
+                )
+            return "new", None
+        except IntegrityError:
+            with self.Session() as s:
+                row = s.scalars(
+                    select(ToolExecution).where(
+                        ToolExecution.run_id == run_id, ToolExecution.tool_use_id == tool_use_id
+                    )
+                ).one()
+                return row.status, row.result
+
+    def finish_tool_execution(self, run_id: str, tool_use_id: str, result: dict[str, Any]) -> None:
+        with self.Session.begin() as s:
+            row = s.scalars(
+                select(ToolExecution).where(
+                    ToolExecution.run_id == run_id, ToolExecution.tool_use_id == tool_use_id
+                )
+            ).one()
+            row.status = "done"
+            row.result = result
+            row.finished_at = _now()
 
     def update_run(self, run_id: str, **fields: Any) -> None:
         with self.Session.begin() as s:
@@ -190,8 +337,16 @@ class RunStore:
 
     def record_approval(
         self, run_id: str, request: dict[str, Any], decision: dict[str, Any]
-    ) -> None:
+    ) -> bool:
+        """Record a decision once per tool call; a retried task does not record it twice."""
         with self.Session.begin() as s:
+            seen = s.scalar(
+                select(func.count())
+                .select_from(Approval)
+                .where(Approval.run_id == run_id, Approval.tool_use_id == request["tool_use_id"])
+            )
+            if seen:
+                return False
             s.add(
                 Approval(
                     run_id=run_id,
@@ -204,6 +359,7 @@ class RunStore:
                     edited_input=decision.get("edited_input"),
                 )
             )
+        return True
 
     def list_approvals(self, run_id: str) -> list[Approval]:
         with self.Session() as s:

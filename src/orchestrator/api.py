@@ -7,7 +7,7 @@ uvicorn orchestrator.api:app --reload
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -15,9 +15,10 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from orchestrator.auth import get_principal
+from orchestrator.auth import AuthConfig, Principal, get_auth_config, get_principal, require
 from orchestrator.db import RunStore
 from orchestrator.hitl import ApprovalDecision
+from orchestrator.runner import ACTIVE, cancel_run
 from orchestrator.tools.registry import ToolRegistry
 
 # --- dispatch (Celery in production, inline in tests) ------------------------------------------
@@ -82,6 +83,12 @@ class RunOut(BaseModel):
     error: str | None
     created_at: datetime
     updated_at: datetime
+    created_by: str | None = None
+    approval_expires_at: datetime | None = None
+    tokens_used: int = 0
+    usage: dict[str, Any] | None = Field(
+        default=None, description="Token counts per Claude model that served the run."
+    )
 
     model_config = {"from_attributes": True}
 
@@ -137,6 +144,7 @@ api = APIRouter(dependencies=[Depends(get_principal)])  # everything here needs 
 
 
 def _run_or_404(store: RunStore, run_id: str):
+    store.expire_overdue()
     run = store.get_run(run_id)
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"run {run_id} not found")
@@ -180,16 +188,26 @@ def list_tools(registry: ToolRegistry = Depends(get_registry)) -> list[dict[str,
 @api.post("/runs", status_code=status.HTTP_202_ACCEPTED, response_model=RunOut)
 def create_run(
     body: RunCreate,
+    principal: Principal = Depends(require("submit")),
     store: RunStore = Depends(get_store),
     dispatcher: Dispatcher = Depends(get_dispatcher),
 ):
-    run = store.create_run(body.goal, body.memory_namespace)
+    run = store.create_run(body.goal, body.memory_namespace, created_by=principal.name)
     dispatcher.start(run.id)
     return store.get_run(run.id)
 
 
 RunStatus = Literal[
-    "queued", "running", "awaiting_approval", "completed", "max_iterations", "failed"
+    "queued",
+    "running",
+    "awaiting_approval",
+    "completed",
+    "max_iterations",
+    "failed",
+    "budget_exceeded",
+    "expired",
+    "cancelling",
+    "cancelled",
 ]
 
 
@@ -201,6 +219,7 @@ def list_runs(
     store: RunStore = Depends(get_store),
 ):
     """Runs, most recently updated first. `?status=awaiting_approval` is the review queue."""
+    store.expire_overdue()
     return store.list_runs(status_filter, limit, offset)
 
 
@@ -225,16 +244,51 @@ def get_approvals(run_id: str, store: RunStore = Depends(get_store)):
 def decide(
     run_id: str,
     body: ApprovalBody,
-    principal: str = Depends(get_principal),
+    principal: Principal = Depends(require("approve")),
+    auth: AuthConfig = Depends(get_auth_config),
     store: RunStore = Depends(get_store),
     dispatcher: Dispatcher = Depends(get_dispatcher),
 ):
-    run = _run_or_404(store, run_id)
+    run = _run_or_404(store, run_id)  # also expires overdue approvals
     if run.status != "awaiting_approval" or not run.pending_approval:
         raise HTTPException(status.HTTP_409_CONFLICT, f"run is {run.status}, not awaiting approval")
-    decision = ApprovalDecision(reviewer=principal, **body.model_dump())
-    store.update_run(run_id, status="queued")
+    if run.created_by == principal.name and not auth.allow_self_approval:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "you started this run, so someone else has to approve its actions",
+        )
+    expires = run.approval_expires_at
+    if expires is not None:
+        if expires.tzinfo is None:  # SQLite returns naive datetimes
+            expires = expires.replace(tzinfo=UTC)
+        if expires <= datetime.now(UTC):
+            store.transition(
+                run_id, {"awaiting_approval"}, status="expired", error="approval window expired"
+            )
+            raise HTTPException(status.HTTP_409_CONFLICT, "the approval window has expired")
+    decision = ApprovalDecision(reviewer=principal.name, **body.model_dump())
+    # Compare-and-set: of two simultaneous decisions only one is accepted.
+    if not store.transition(run_id, {"awaiting_approval"}, status="queued"):
+        current = store.get_run(run_id)
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"run is {current.status}, not awaiting approval"
+        )
     dispatcher.resume(run_id, decision.model_dump())
+    return store.get_run(run_id)
+
+
+@api.post("/runs/{run_id}/cancel", response_model=RunOut)
+def cancel(
+    run_id: str,
+    principal: Principal = Depends(require("submit", "approve")),
+    store: RunStore = Depends(get_store),
+):
+    """Cancel a run. A paused or queued run stops at once; a running one at its next step."""
+    _run_or_404(store, run_id)
+    try:
+        cancel_run(store, run_id, by=principal.name)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     return store.get_run(run_id)
 
 
@@ -242,11 +296,12 @@ def decide(
 def replay(
     run_id: str,
     body: ReplayRequest,
+    principal: Principal = Depends(require("submit")),
     store: RunStore = Depends(get_store),
     dispatcher: Dispatcher = Depends(get_dispatcher),
 ):
     run = _run_or_404(store, run_id)
-    if run.status in ("queued", "running"):
+    if run.status in ACTIVE | {"queued"}:
         raise HTTPException(status.HTTP_409_CONFLICT, f"run is {run.status}")
     if body.from_step is not None:
         step = store.get_step(run_id, body.from_step)
@@ -255,7 +310,8 @@ def replay(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 f"step {body.from_step} has no checkpoint to replay from",
             )
-    store.update_run(run_id, status="queued")
+    if not store.transition(run_id, {run.status}, status="queued"):
+        raise HTTPException(status.HTTP_409_CONFLICT, "the run changed; try again")
     dispatcher.replay(run_id, body.from_step)
     return store.get_run(run_id)
 

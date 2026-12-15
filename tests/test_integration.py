@@ -31,6 +31,17 @@ def _build(llm, registry, store, memory):
     return Orchestrator(graph, store)
 
 
+def test_postgres_schema_matches_the_models():
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    from orchestrator.db import Base
+
+    store = RunStore.from_url(os.environ["ORCH_DATABASE_URL"])  # runs the migrations
+    with store.engine.connect() as conn:
+        assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
+
+
 def test_pause_survives_a_new_process_and_resumes_from_redis(registry):
     store = RunStore.from_url(os.environ["ORCH_DATABASE_URL"])
     memory = RedisMemory.from_url(os.environ["ORCH_REDIS_URL"])

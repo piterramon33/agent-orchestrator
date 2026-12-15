@@ -25,6 +25,13 @@ class Settings(BaseSettings):
     # With none set the API refuses every request except /health, unless auth_disabled is true.
     api_tokens: str = ""
     auth_disabled: bool = False
+    # Whoever started a run may not approve its actions, unless this is true (single-user setups).
+    allow_self_approval: bool = False
+
+    # A run waiting for approval expires after this many seconds (0 = never).
+    approval_ttl_seconds: int = 24 * 3600
+    # Stop a run once it has used this many Claude tokens in total (0 = no limit).
+    run_token_budget: int = 2_000_000
 
     # Approval notifications: POST a JSON event here when a run pauses for approval.
     # With a secret set, requests are signed (X-Orchestrator-Signature: sha256=<hmac>).

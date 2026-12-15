@@ -52,6 +52,7 @@ def get_orchestrator() -> Orchestrator:
         policy=ApprovalPolicy(registry),
         step_log=store,
         checkpointer=redis_checkpointer(settings.redis_url),
+        token_budget=settings.run_token_budget,
     )
     notifier = None
     if settings.approval_webhook_url:
@@ -60,4 +61,10 @@ def get_orchestrator() -> Orchestrator:
             secret=settings.approval_webhook_secret,
             base_url=settings.public_base_url,
         )
-    return Orchestrator(graph, store, settings.max_iterations, notifier=notifier)
+    return Orchestrator(
+        graph,
+        store,
+        settings.max_iterations,
+        notifier=notifier,
+        approval_ttl_seconds=settings.approval_ttl_seconds,
+    )

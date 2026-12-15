@@ -85,8 +85,12 @@ Add a test for the schema, a valid call and at least one rejected input.
 (`claude-opus-5-5`) does not accept a forced `tool_choice`, sampling parameters or a thinking
 budget, so use structured outputs or `effort` instead.
 
-**Database.** Tables are created with `create_all`; there are no migrations yet. If you change a
-model in `db.py`, say so in the PR. Adding Alembic is a welcome contribution.
+**Database.** Postgres schema changes go through Alembic migrations in
+`src/orchestrator/migrations/versions/`, which every API and worker process applies on startup
+(`orchestrator.migrate`). If you change a model in `db.py`, add a numbered revision next to the
+existing ones in the same PR, using `op.batch_alter_table` so it also runs on SQLite.
+`tests/test_migrations.py` fails if the migrations and the models disagree. SQLite (tests and
+the demo) builds its tables straight from the models.
 
 **Demo GIF.** If you change what the demo prints, regenerate `docs/demo.gif`:
 

@@ -22,15 +22,24 @@ class InlineDispatcher:
         self.orch.replay(run_id, from_step)
 
 
-BOB = "bob-token-0123456789abcdef"
-EVE = "eve-token-0123456789abcdef"
+BOB = "bob-token-0123456789abcdef"  # submit + approve
+EVE = "eve-token-0123456789abcdef"  # submit + approve
+SAM = "sam-token-0123456789abcdef"  # submit only
+ANN = "ann-token-0123456789abcdef"  # approve only
+EMAIL = {"to": "a@b.co", "subject": "s", "body": "b"}
+
+
+def as_(token):
+    return {"authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
 def anon(make_orchestrator, store, registry):
     """A client with no credentials; the API is configured with tokens for bob and eve."""
     orch = make_orchestrator()
-    tokens = auth.AuthConfig(tokens=auth.parse_tokens(f"bob:{BOB},eve:{EVE}"))
+    tokens = auth.AuthConfig(
+        tokens=auth.parse_tokens(f"bob:{BOB},eve:{EVE},sam:{SAM}:submit,ann:{ANN}:approve")
+    )
     api.app.dependency_overrides = {
         api.get_store: lambda: store,
         api.get_registry: lambda: registry,
@@ -61,9 +70,17 @@ def test_full_approval_flow_over_http(client, llm):
     assert run["status"] == "awaiting_approval"
     assert run["pending_approval"]["tool"] == "send_email"
 
+    assert run["created_by"] == "bob"
+
+    # bob started the run, so bob may not approve it
+    own = client.post(f"/runs/{run_id}/approval", json={"approved": True})
+    assert own.status_code == 403 and "someone else" in own.json()["detail"]
+
     # a reviewer name in the body is ignored: the token decides who approved
     decided = client.post(
-        f"/runs/{run_id}/approval", json={"approved": True, "reviewer": "mallory"}
+        f"/runs/{run_id}/approval",
+        json={"approved": True, "reviewer": "mallory"},
+        headers=as_(EVE),
     )
     assert decided.status_code == 202
     run = client.get(f"/runs/{run_id}").json()
@@ -71,9 +88,9 @@ def test_full_approval_flow_over_http(client, llm):
 
     steps = client.get(f"/runs/{run_id}/steps").json()
     assert [s["node"] for s in steps] == ["plan", "act", "approve", "approve", "execute", "reflect"]
-    assert client.get(f"/runs/{run_id}/approvals").json()[0]["reviewer"] == "bob"
+    assert client.get(f"/runs/{run_id}/approvals").json()[0]["reviewer"] == "eve"
 
-    again = client.post(f"/runs/{run_id}/approval", json={"approved": True})
+    again = client.post(f"/runs/{run_id}/approval", json={"approved": True}, headers=as_(EVE))
     assert again.status_code == 409
 
 
@@ -128,11 +145,17 @@ def test_fails_closed_without_configured_tokens(anon):
 
 
 def test_token_parsing():
-    assert auth.parse_tokens(" alice : 0123456789abcdef0 ,") == {"0123456789abcdef0": "alice"}
+    both = auth.parse_tokens(" alice : 0123456789abcdef0 ,")
+    assert both == {"0123456789abcdef0": auth.Principal("alice", auth.ROLES)}
+    only = auth.parse_tokens("bob:0123456789abcdef1:approve,cy:0123456789abcdef2:submit+approve")
+    assert only["0123456789abcdef1"].roles == {"approve"}
+    assert only["0123456789abcdef2"].roles == auth.ROLES
     with pytest.raises(ValueError, match="too short"):
         auth.parse_tokens("alice:short")
     with pytest.raises(ValueError, match="name:token"):
         auth.parse_tokens("just-a-token-without-a-name")
+    with pytest.raises(ValueError, match="unknown role"):
+        auth.parse_tokens("alice:0123456789abcdef0:admin")
 
 
 def test_list_runs_filters_by_status(client, llm, store):
@@ -160,3 +183,59 @@ def test_review_page_is_public_and_locked_down(anon):
     csp = page.headers["content-security-policy"]
     assert "default-src 'none'" in csp and "frame-ancestors 'none'" in csp
     assert "Bearer" in page.text and "innerHTML" not in page.text
+
+
+def _paused_run(anon, llm, token=BOB):
+    llm.push(plan("send it"), ScriptedLLM.tool_call("send_email", EMAIL, "tu_1"))
+    run_id = anon.post("/runs", json={"goal": "send it"}, headers=as_(token)).json()["id"]
+    assert anon.get(f"/runs/{run_id}", headers=as_(token)).json()["status"] == "awaiting_approval"
+    return run_id
+
+
+def test_roles_limit_what_a_token_can_do(anon, llm):
+    # approve-only tokens cannot start runs; submit-only tokens cannot approve
+    assert anon.post("/runs", json={"goal": "x"}, headers=as_(ANN)).status_code == 403
+    run_id = _paused_run(anon, llm, token=SAM)
+    denied = anon.post(f"/runs/{run_id}/approval", json={"approved": True}, headers=as_(BOB))
+    assert denied.status_code == 202  # bob has both roles and did not start it
+    run_id = _paused_run(anon, llm, token=BOB)
+    resp = anon.post(f"/runs/{run_id}/approval", json={"approved": True}, headers=as_(SAM))
+    assert resp.status_code == 403 and "approve" in resp.json()["detail"]
+    llm.push(reflect("finish", answer="ok"))
+    ok = anon.post(f"/runs/{run_id}/approval", json={"approved": True}, headers=as_(ANN))
+    assert ok.status_code == 202
+    assert anon.get(f"/runs/{run_id}", headers=as_(ANN)).json()["status"] == "completed"
+
+
+def test_self_approval_can_be_allowed_for_single_user_setups(anon, llm):
+    config = auth.AuthConfig(tokens=auth.parse_tokens(f"bob:{BOB}"), allow_self_approval=True)
+    api.app.dependency_overrides[auth.get_auth_config] = lambda: config
+    run_id = _paused_run(anon, llm)
+    llm.push(reflect("finish", answer="ok"))
+    resp = anon.post(f"/runs/{run_id}/approval", json={"approved": True}, headers=as_(BOB))
+    assert resp.status_code == 202
+
+
+def test_cancel_a_paused_run(anon, llm):
+    run_id = _paused_run(anon, llm)
+    resp = anon.post(f"/runs/{run_id}/cancel", headers=as_(ANN))
+    assert resp.status_code == 200 and resp.json()["status"] == "cancelled"
+    assert resp.json()["error"] == "cancelled by ann"
+    late = anon.post(f"/runs/{run_id}/approval", json={"approved": True}, headers=as_(EVE))
+    assert late.status_code == 409
+    assert anon.post(f"/runs/{run_id}/cancel", headers=as_(BOB)).status_code == 409
+    steps = anon.get(f"/runs/{run_id}/steps", headers=as_(BOB)).json()
+    assert steps[-1]["node"] == "cancel"
+
+
+def test_expired_approvals_cannot_be_approved(anon, llm, store):
+    from datetime import UTC, datetime, timedelta
+
+    run_id = _paused_run(anon, llm)
+    store.update_run(run_id, approval_expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    resp = anon.post(f"/runs/{run_id}/approval", json={"approved": True}, headers=as_(EVE))
+    assert resp.status_code == 409
+    run = anon.get(f"/runs/{run_id}", headers=as_(BOB)).json()
+    assert run["status"] == "expired" and run["error"] == "approval window expired"
+    queue = anon.get("/runs", params={"status": "awaiting_approval"}, headers=as_(BOB)).json()
+    assert queue == []

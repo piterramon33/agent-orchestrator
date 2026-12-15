@@ -102,6 +102,51 @@ After each action, judge whether the current plan step is complete and what shou
 Only save a memory_note for lessons that would help on future, different runs."""
 
 
+# --- budget, usage and the tool ledger -----------------------------------------------------------
+
+
+class BudgetExceeded(RuntimeError):
+    """The run has used its token budget; the runner marks it `budget_exceeded`."""
+
+
+class UsageLedger(Protocol):
+    def add_usage(self, run_id: str, model: str, usage: dict[str, Any]) -> int: ...
+
+    def tokens_used(self, run_id: str) -> int: ...
+
+
+class ToolLedger(Protocol):
+    def begin_tool_execution(
+        self, run_id: str, tool_use_id: str, tool: str
+    ) -> tuple[str, dict[str, Any] | None]: ...
+
+    def finish_tool_execution(
+        self, run_id: str, tool_use_id: str, result: dict[str, Any]
+    ) -> None: ...
+
+
+class InMemoryToolLedger:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def begin_tool_execution(self, run_id, tool_use_id, tool):
+        row = self.rows.get((run_id, tool_use_id))
+        if row is None:
+            self.rows[(run_id, tool_use_id)] = {"status": "started", "result": None}
+            return "new", None
+        return row["status"], row["result"]
+
+    def finish_tool_execution(self, run_id, tool_use_id, result):
+        self.rows[(run_id, tool_use_id)] = {"status": "done", "result": result}
+
+
+UNKNOWN_OUTCOME = (
+    "Not run: an earlier attempt at this exact action started but never recorded a result "
+    "(the worker probably crashed mid-call), so it may already have happened. It was not "
+    "repeated automatically; a human needs to check whether it took effect."
+)
+
+
 # --- step logging ------------------------------------------------------------------------------
 
 
@@ -179,9 +224,30 @@ def build_graph(
     policy: ApprovalPolicy | None = None,
     step_log: StepLog | None = None,
     checkpointer: Any = None,
+    usage_ledger: UsageLedger | None = None,
+    tool_ledger: ToolLedger | None = None,
+    token_budget: int = 0,
 ):
     policy = policy or ApprovalPolicy(registry)
     log = step_log or NullStepLog()
+    # The run store (Postgres) is all three: step log, usage ledger and tool ledger.
+    usage = usage_ledger or (step_log if hasattr(step_log, "add_usage") else None)
+    ledger = tool_ledger or (
+        step_log if hasattr(step_log, "begin_tool_execution") else InMemoryToolLedger()
+    )
+
+    def complete(state: AgentState, **kwargs: Any):
+        """Every Claude call goes through here: enforce the budget, then record the usage."""
+        run_id = state["run_id"]
+        if usage is not None and token_budget:
+            used = usage.tokens_used(run_id)
+            if used >= token_budget:
+                raise BudgetExceeded(f"token budget used up: {used:,} of {token_budget:,}")
+        response = llm.complete(**kwargs)
+        if usage is not None:
+            usage.add_usage(run_id, response.model, response.usage)
+        return response
+
     tool_lines = "\n".join(
         f"- {spec['name']} - {spec['risk']} - {spec['description'].splitlines()[0]}"
         for spec in registry.describe()
@@ -201,7 +267,8 @@ def build_graph(
             parts.append("What happened so far:\n" + _observation_digest(state))
             if state.get("reflections"):
                 parts.append(f"Why we are replanning: {state['reflections'][-1]['assessment']}")
-        response = llm.complete(
+        response = complete(
+            state,
             system=plan_system,
             messages=[{"role": "user", "content": "\n\n".join(parts)}],
             schema=Plan,
@@ -224,7 +291,7 @@ def build_graph(
         elif state.get("instructed") != here or messages[-1]["role"] == "assistant":
             new_messages.append({"role": "user", "content": _next_instruction(state)})
 
-        response = llm.complete(system=ACT_SYSTEM, messages=messages + new_messages, tools=tools)
+        response = complete(state, system=ACT_SYSTEM, messages=messages + new_messages, tools=tools)
         new_messages.append({"role": "assistant", "content": response.content})
 
         update: dict[str, Any] = {"messages": new_messages, "instructed": here}
@@ -271,7 +338,7 @@ def build_graph(
             else:
                 if approval.get("edited_input") is not None:
                     tool_input = approval["edited_input"]
-                result = registry.execute(action["tool"], tool_input)
+                result = run_once(state["run_id"], action, tool_input)
                 if approval.get("edited_input") is not None:
                     result = ToolResult(
                         result.ok,
@@ -298,6 +365,19 @@ def build_graph(
             "approval": None,
         }
 
+    def run_once(run_id: str, action: dict[str, Any], tool_input: dict[str, Any]) -> ToolResult:
+        """Run an approved action at most once, whatever retries or replays happen later."""
+        status, prior = ledger.begin_tool_execution(run_id, action["tool_use_id"], action["tool"])
+        if status == "done" and prior is not None:
+            return ToolResult(bool(prior.get("ok")), str(prior.get("content", "")))
+        if status != "new":
+            return ToolResult(False, UNKNOWN_OUTCOME)
+        result = registry.execute(action["tool"], tool_input)
+        ledger.finish_tool_execution(
+            run_id, action["tool_use_id"], {"ok": result.ok, "content": result.content}
+        )
+        return result
+
     def reflect(state: AgentState) -> dict[str, Any]:
         step_idx = state["current_step"]
         prompt = "\n\n".join(
@@ -309,8 +389,11 @@ def build_graph(
                 "Earlier results:\n" + _observation_digest(state, skip_last=True),
             ]
         )
-        result = llm.complete(
-            system=REFLECT_SYSTEM, messages=[{"role": "user", "content": prompt}], schema=Reflection
+        result = complete(
+            state,
+            system=REFLECT_SYSTEM,
+            messages=[{"role": "user", "content": prompt}],
+            schema=Reflection,
         ).parse(Reflection)
 
         if result.memory_note.strip():
