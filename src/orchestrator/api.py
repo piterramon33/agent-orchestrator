@@ -9,11 +9,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 from orchestrator.auth import AuthConfig, Principal, get_auth_config, get_principal, require
 from orchestrator.db import RunStore
@@ -68,6 +68,14 @@ def get_registry() -> ToolRegistry:
 # --- schemas -----------------------------------------------------------------------------------
 
 
+def _as_utc(value: datetime) -> datetime:
+    """SQLite hands back naive datetimes; they are UTC. Say so, or browsers read local time."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+UTCDatetime = Annotated[datetime, AfterValidator(_as_utc)]
+
+
 class RunCreate(BaseModel):
     goal: str = Field(min_length=1, max_length=8000)
     memory_namespace: str = Field(default="default", max_length=128)
@@ -81,10 +89,10 @@ class RunOut(BaseModel):
     final_answer: str | None
     pending_approval: dict[str, Any] | None
     error: str | None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UTCDatetime
+    updated_at: UTCDatetime
     created_by: str | None = None
-    approval_expires_at: datetime | None = None
+    approval_expires_at: UTCDatetime | None = None
     tokens_used: int = 0
     usage: dict[str, Any] | None = Field(
         default=None, description="Token counts per Claude model that served the run."
@@ -102,7 +110,7 @@ class StepOut(BaseModel):
     error: str | None
     duration_ms: int | None
     checkpoint_id: str | None
-    created_at: datetime
+    created_at: UTCDatetime
 
     model_config = {"from_attributes": True}
 
@@ -115,7 +123,7 @@ class ApprovalOut(BaseModel):
     reviewer: str
     comment: str
     edited_input: dict[str, Any] | None
-    decided_at: datetime
+    decided_at: UTCDatetime
 
     model_config = {"from_attributes": True}
 
@@ -273,7 +281,9 @@ def decide(
         raise HTTPException(
             status.HTTP_409_CONFLICT, f"run is {current.status}, not awaiting approval"
         )
-    dispatcher.resume(run_id, decision.model_dump())
+    # The tool_use_id ties the decision to this request: a stale task can't apply it elsewhere.
+    tool_use_id = run.pending_approval.get("tool_use_id")
+    dispatcher.resume(run_id, decision.model_dump() | {"tool_use_id": tool_use_id})
     return store.get_run(run_id)
 
 

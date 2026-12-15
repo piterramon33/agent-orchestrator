@@ -71,6 +71,7 @@ def test_full_approval_flow_over_http(client, llm):
     assert run["pending_approval"]["tool"] == "send_email"
 
     assert run["created_by"] == "bob"
+    assert run["updated_at"].endswith("Z")  # times always carry their zone, even from SQLite
 
     # bob started the run, so bob may not approve it
     own = client.post(f"/runs/{run_id}/approval", json={"approved": True})

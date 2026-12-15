@@ -110,6 +110,29 @@ def test_a_redelivered_start_continues_from_the_checkpoint(registry, memory, sto
     assert [c["schema"] for c in second.calls] == [None, "Reflection"]  # the plan was not redone
 
 
+def test_a_stale_decision_is_not_applied_to_the_next_approval(llm, registry, memory, store):
+    second = EMAIL | {"to": "cfo@example.com"}
+    llm.push(plan("email twice"), ScriptedLLM.tool_call("send_email", EMAIL, "tu_a"))
+    orch = _orchestrator(llm, registry, memory, store)
+    run = store.create_run("email ops, then the cfo")
+    orch.start(run.id)
+
+    first_decision = {"approved": True, "reviewer": "eve", "tool_use_id": "tu_a"}
+    llm.push(
+        reflect("continue", complete=False),
+        ScriptedLLM.tool_call("send_email", second, "tu_b"),
+    )
+    assert orch.resume(run.id, first_decision).status == "awaiting_approval"  # now for tu_b
+    assert len(_outbox()) == 1
+
+    # The task for the first decision is delivered again (its worker died before the ack).
+    outcome = orch.resume(run.id, first_decision)
+    assert outcome.status == "awaiting_approval"
+    assert outcome.pending_approval["tool_use_id"] == "tu_b"
+    assert len(_outbox()) == 1  # the cfo email still waits for its own decision
+    assert [a.tool_use_id for a in store.list_approvals(run.id)] == ["tu_a"]
+
+
 def test_resume_without_a_pause_is_refused(llm, make_orchestrator, store):
     run = store.create_run("x")
     with pytest.raises(ValueError):

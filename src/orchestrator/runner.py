@@ -119,6 +119,11 @@ class Orchestrator:
         ):
             # Nothing to answer and nothing to continue from: this run never paused.
             raise ValueError(f"run {run_id} is not waiting for approval")
+        if not self._decision_is_current(run_id, request, decision.get("tool_use_id")):
+            # A redelivered task for an earlier approval: the run has paused again since, for
+            # another tool call. Applying this decision there would approve the wrong action.
+            log.warning("run %s: ignoring a stale decision", run_id)
+            return self._current(run_id)
         checked = ApprovalDecision.model_validate(decision).model_dump()
         if not self.store.transition(
             run_id,
@@ -261,6 +266,22 @@ class Orchestrator:
         snapshot = self.graph.get_state(self.config(run_id))
         interrupts = [i for task in snapshot.tasks for i in task.interrupts]
         return interrupts[0].value if interrupts else None
+
+    def _decision_is_current(
+        self, run_id: str, request: dict[str, Any] | None, expected: str | None
+    ) -> bool:
+        """Is the decision (made for tool call `expected`) for what the run is waiting on?
+
+        Decisions from the API carry the tool_use_id they answer; direct calls may leave it out.
+        With no request pending, a retried task is still current only if its decision is the
+        last one recorded (it was applied before the worker died).
+        """
+        if not expected:
+            return True
+        if request is not None:
+            return request.get("tool_use_id") == expected
+        approvals = self.store.list_approvals(run_id)
+        return bool(approvals) and approvals[-1].tool_use_id == expected
 
     def _cancel_requested(self, run_id: str) -> bool:
         run = self.store.get_run(run_id)
