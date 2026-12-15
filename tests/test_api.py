@@ -133,3 +133,30 @@ def test_token_parsing():
         auth.parse_tokens("alice:short")
     with pytest.raises(ValueError, match="name:token"):
         auth.parse_tokens("just-a-token-without-a-name")
+
+
+def test_list_runs_filters_by_status(client, llm, store):
+    llm.push(
+        plan("send it"),
+        ScriptedLLM.tool_call("send_email", {"to": "a@b.co", "subject": "s", "body": "b"}, "tu_1"),
+    )
+    waiting = client.post("/runs", json={"goal": "needs approval"}).json()["id"]
+    done = store.create_run("already finished")
+    store.update_run(done.id, status="completed")
+
+    queue = client.get("/runs", params={"status": "awaiting_approval"}).json()
+    assert [r["id"] for r in queue] == [waiting]
+    assert queue[0]["pending_approval"]["tool"] == "send_email"
+    assert {r["id"] for r in client.get("/runs").json()} == {waiting, done.id}
+    assert len(client.get("/runs", params={"limit": 1}).json()) == 1
+    assert client.get("/runs", params={"status": "bogus"}).status_code == 422
+    assert client.get("/runs", params={"limit": 0}).status_code == 422
+
+
+def test_review_page_is_public_and_locked_down(anon):
+    page = anon.get("/review")
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    csp = page.headers["content-security-policy"]
+    assert "default-src 'none'" in csp and "frame-ancestors 'none'" in csp
+    assert "Bearer" in page.text and "innerHTML" not in page.text

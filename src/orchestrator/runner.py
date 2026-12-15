@@ -17,6 +17,7 @@ from langgraph.types import Command
 from orchestrator.db import RunStore
 from orchestrator.graph import initial_state
 from orchestrator.hitl import ApprovalDecision
+from orchestrator.notify import Notifier
 
 log = logging.getLogger(__name__)
 
@@ -33,10 +34,17 @@ class RunOutcome:
 
 
 class Orchestrator:
-    def __init__(self, graph: Any, store: RunStore, max_iterations: int = 12) -> None:
+    def __init__(
+        self,
+        graph: Any,
+        store: RunStore,
+        max_iterations: int = 12,
+        notifier: Notifier | None = None,
+    ) -> None:
         self.graph = graph
         self.store = store
         self.max_iterations = max_iterations
+        self.notifier = notifier
 
     @staticmethod
     def config(run_id: str, checkpoint_id: str | None = None) -> dict[str, Any]:
@@ -136,6 +144,7 @@ class Orchestrator:
         if interrupts:
             request = interrupts[0].value
             self.store.update_run(run_id, status="awaiting_approval", pending_approval=request)
+            self._notify(run_id, request)
             return RunOutcome(run_id, "awaiting_approval", pending_approval=request)
 
         values = snapshot.values
@@ -144,3 +153,12 @@ class Orchestrator:
             status = "completed"
         self.store.update_run(run_id, status=status, final_answer=values.get("final_answer"))
         return RunOutcome(run_id, status, final_answer=values.get("final_answer"))
+
+    def _notify(self, run_id: str, request: dict[str, Any]) -> None:
+        if self.notifier is None:
+            return
+        try:
+            run = self.store.get_run(run_id)
+            self.notifier.approval_requested(run_id, run.goal if run else "", request)
+        except Exception:  # a notification must never fail the run
+            log.exception("approval notification for run %s failed", run_id)

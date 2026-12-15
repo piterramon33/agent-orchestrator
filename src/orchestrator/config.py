@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     api_tokens: str = ""
     auth_disabled: bool = False
 
+    # Approval notifications: POST a JSON event here when a run pauses for approval.
+    # With a secret set, requests are signed (X-Orchestrator-Signature: sha256=<hmac>).
+    approval_webhook_url: str = ""
+    approval_webhook_secret: str = ""
+    # Public address of this API, used for links in notifications.
+    public_base_url: str = "http://localhost:8000"
+
 
 @lru_cache
 def get_settings() -> Settings:

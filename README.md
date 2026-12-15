@@ -68,17 +68,33 @@ curl -s localhost:8000/runs/<run_id>/steps -H "authorization: Bearer $TOKEN"
 
 Interactive API docs: http://localhost:8000/docs
 
+### Reviewing approvals
+
+Open http://localhost:8000/review and sign in with an API token. The page lists every run
+waiting for approval: the goal, the tool, its risk level and its exact arguments. You can
+approve, reject with a comment (the agent sees it and adjusts), or edit the arguments and
+approve. It refreshes every 10 seconds; recent runs are listed underneath.
+
+To be told when a run needs you, set `ORCH_APPROVAL_WEBHOOK_URL`. Each time a run pauses, the
+worker POSTs a JSON event (`approval_requested`, with the run id, goal, tool, arguments and a
+`review_url` link). Set `ORCH_APPROVAL_WEBHOOK_SECRET` and every request carries
+`X-Orchestrator-Signature: sha256=<HMAC-SHA256 of the body>` so the receiver can check it came
+from you. A failing webhook is logged and never blocks the run; the queue is always at
+`GET /runs?status=awaiting_approval`.
+
 ## API
 
 | Method | Path | |
 |---|---|---|
 | `POST` | `/runs` | `{goal, memory_namespace?}` → creates a run, queues it on Celery |
+| `GET` | `/runs` | `?status=&limit=&offset=`, newest first; `?status=awaiting_approval` is the review queue |
 | `GET` | `/runs/{id}` | status, final answer, pending approval request |
 | `GET` | `/runs/{id}/steps` | the step log |
 | `GET` | `/runs/{id}/approvals` | approval audit trail |
 | `POST` | `/runs/{id}/approval` | `{approved, comment?, edited_input?}`; the reviewer is the token's name |
 | `POST` | `/runs/{id}/replay` | `{from_step?}`: fork after a step, or retry from the latest checkpoint |
 | `GET` | `/tools` | registered tools, risk levels and schemas |
+| `GET` | `/review` | reviewer page (the page is public; everything it does needs a token) |
 
 Run statuses: `queued` → `running` → `awaiting_approval` ⇄ `running` → `completed` | `max_iterations` | `failed`.
 

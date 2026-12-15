@@ -8,9 +8,11 @@ uvicorn orchestrator.api:app --reload
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Protocol
+from pathlib import Path
+from typing import Any, Literal, Protocol
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from orchestrator.auth import get_principal
@@ -141,6 +143,30 @@ def _run_or_404(store: RunStore, run_id: str):
     return run
 
 
+_REVIEW_PAGE = Path(__file__).with_name("static") / "review.html"
+# The page renders goals and tool arguments written by users and the model: it only ever inserts
+# them as text, and this policy blocks anything it does not load itself.
+_REVIEW_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
+)
+
+
+@app.get("/review", response_class=HTMLResponse, include_in_schema=False)
+def review_page() -> HTMLResponse:
+    """Reviewer UI. The page itself is public; every call it makes needs a bearer token."""
+    return HTMLResponse(
+        _REVIEW_PAGE.read_text(encoding="utf-8"),
+        headers={
+            "content-security-policy": _REVIEW_CSP,
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+            "cache-control": "no-store",
+        },
+    )
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -160,6 +186,22 @@ def create_run(
     run = store.create_run(body.goal, body.memory_namespace)
     dispatcher.start(run.id)
     return store.get_run(run.id)
+
+
+RunStatus = Literal[
+    "queued", "running", "awaiting_approval", "completed", "max_iterations", "failed"
+]
+
+
+@api.get("/runs", response_model=list[RunOut])
+def list_runs(
+    status_filter: RunStatus | None = Query(default=None, alias="status"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    store: RunStore = Depends(get_store),
+):
+    """Runs, most recently updated first. `?status=awaiting_approval` is the review queue."""
+    return store.list_runs(status_filter, limit, offset)
 
 
 @api.get("/runs/{run_id}", response_model=RunOut)

@@ -35,10 +35,13 @@ services:
     ports: ["5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orchestrator"]
+      test: ["CMD-SHELL", "pg_isready -U orchestrator -d orchestrator"]
       interval: 2s
       timeout: 3s
       retries: 30
+      # The first start initialises the database, which can take minutes on a slow disk.
+      start_period: 180s
+      start_interval: 2s
 
   api:
     <<: *app

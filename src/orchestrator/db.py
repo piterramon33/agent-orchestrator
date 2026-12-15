@@ -120,6 +120,13 @@ class RunStore:
         with self.Session() as s:
             return s.get(Run, run_id)
 
+    def list_runs(self, status: str | None = None, limit: int = 50, offset: int = 0) -> list[Run]:
+        query = select(Run).order_by(Run.updated_at.desc(), Run.id).limit(limit).offset(offset)
+        if status is not None:
+            query = query.where(Run.status == status)
+        with self.Session() as s:
+            return list(s.scalars(query))
+
     def update_run(self, run_id: str, **fields: Any) -> None:
         with self.Session.begin() as s:
             run = s.get(Run, run_id)

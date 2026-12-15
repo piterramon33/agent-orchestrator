@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Orchestrator · Review</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1d2330; --muted: #5d6575; --line: #dde1e8;
+    --accent: #2f5bd3; --ok: #1d7a46; --bad: #b42318; --warn: #a15c00; --code: #f1f3f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b1f27; --ink: #e6e9ef; --muted: #9aa3b2; --line: #2c3240;
+      --accent: #7a9cff; --ok: #4cc287; --bad: #ff7b72; --warn: #e3a23c; --code: #232834;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+           padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
+  h1 { font-size: 17px; margin: 0; }
+  h2 { font-size: 15px; margin: 28px 0 10px; color: var(--muted); font-weight: 600; }
+  main { max-width: 920px; margin: 0 auto; padding: 0 24px 48px; }
+  input, textarea, button { font: inherit; color: inherit; }
+  input, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; }
+  textarea { width: 100%; resize: vertical; }
+  button { border: 1px solid var(--line); background: var(--card); border-radius: 6px;
+           padding: 7px 14px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.approve { background: var(--ok); border-color: var(--ok); color: #fff; }
+  button.reject { color: var(--bad); border-color: var(--bad); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .status { font-size: 13px; color: var(--muted); min-height: 20px; margin-top: 12px; }
+  .status.error { color: var(--bad); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin-bottom: 14px; }
+  .card.highlight { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
+  .goal { font-weight: 600; margin-bottom: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .meta { font-size: 13px; color: var(--muted); }
+  .tool { font-family: ui-monospace, Consolas, monospace; font-weight: 600; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+           border: 1px solid currentColor; }
+  .risk-high { color: var(--bad); } .risk-medium { color: var(--warn); } .risk-low { color: var(--ok); }
+  pre { background: var(--code); border-radius: 6px; padding: 10px 12px; margin: 10px 0; overflow: auto;
+        font: 13px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .why { margin: 8px 0; white-space: pre-wrap; }
+  .actions { margin-top: 10px; }
+  .edit { display: none; margin-top: 10px; }
+  .edit.open { display: block; }
+  .empty { color: var(--muted); padding: 18px; text-align: center; border: 1px dashed var(--line); border-radius: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; }
+  td.goalcell { overflow-wrap: anywhere; }
+  .st-completed { color: var(--ok); } .st-failed { color: var(--bad); }
+  .st-awaiting_approval { color: var(--warn); font-weight: 600; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Agent Orchestrator · Review</h1>
+  <form id="login" class="row" autocomplete="off">
+    <input id="token" type="password" placeholder="API token" aria-label="API token" size="28">
+    <button type="submit">Sign in</button>
+  </form>
+  <div id="signedin" class="row hidden">
+    <span class="meta" id="who">Signed in</span>
+    <button id="refresh" type="button">Refresh</button>
+    <button id="signout" type="button">Sign out</button>
+  </div>
+</header>
+<main>
+  <div id="status" class="status" role="status" aria-live="polite"></div>
+  <h2>Waiting for approval</h2>
+  <div id="queue"><div class="empty">Sign in with an API token to see runs.</div></div>
+  <h2>Recent runs</h2>
+  <table>
+    <thead><tr><th>Status</th><th>Goal</th><th>Updated</th></tr></thead>
+    <tbody id="recent"></tbody>
+  </table>
+</main>
+<script>
+"use strict";
+// Every value shown here (goals, tool arguments, reasons) comes from users or the model.
+// It is only ever inserted with textContent, never as HTML.
+const KEY = "orchestrator-review-token";
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem(KEY) || "";
+let timer = null;
+let queueKey = null;  // what the queue currently shows, so unchanged data is not redrawn
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else node.setAttribute(k, v);
+  }
+  for (const child of children) node.append(child);
+  return node;
+}
+
+function setStatus(message, isError = false) {
+  $("status").textContent = message;
+  $("status").classList.toggle("error", isError);
+}
+
+async function call(path, options = {}) {
+  const resp = await fetch(path, {
+    ...options,
+    headers: { "authorization": `Bearer ${token}`, "content-type": "application/json" },
+  });
+  if (resp.status === 401) { signOut(); throw new Error("That token was rejected. Sign in again."); }
+  if (resp.status === 503) throw new Error("The server has no API tokens configured (ORCH_API_TOKENS).");
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try { const body = await resp.json(); if (body.detail) detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail); } catch {}
+    throw new Error(detail);
+  }
+  return resp.json();
+}
+
+function busy() {
+  // Don't redraw the queue while a reviewer has typed a comment or is editing arguments,
+  // wherever the focus is: a redraw would throw their text away.
+  const typed = [...document.querySelectorAll("#queue textarea.comment")].some((t) => t.value.trim() !== "");
+  return typed || document.querySelector(".edit.open") !== null;
+}
+
+async function load(force = false) {
+  if (!token) return;
+  try {
+    const [waiting, recent] = await Promise.all([
+      call("/runs?status=awaiting_approval&limit=100"),
+      call("/runs?limit=20"),
+    ]);
+    const key = waiting.map((r) => `${r.id}@${r.updated_at}`).join("|");
+    if (force || (key !== queueKey && !busy())) {
+      renderQueue(waiting);
+      queueKey = key;
+    }
+    renderRecent(recent);
+    setStatus(`Updated ${new Date().toLocaleTimeString()} · ${waiting.length} waiting`);
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+function renderQueue(runs) {
+  const queue = $("queue");
+  queue.replaceChildren();
+  if (runs.length === 0) {
+    queue.append(el("div", { class: "empty", text: "Nothing is waiting for approval." }));
+    return;
+  }
+  for (const run of runs) queue.append(card(run));
+  const target = location.hash.slice(1);
+  if (target) document.getElementById(`run-${target}`)?.classList.add("highlight");
+}
+
+function card(run) {
+  const req = run.pending_approval || {};
+  const risk = String(req.risk || "unknown");
+  const argsText = JSON.stringify(req.input ?? {}, null, 2);
+
+  const comment = el("textarea", { class: "comment", rows: "2", placeholder: "Comment (required to reject)", "aria-label": "Comment" });
+  const editBox = el("textarea", { rows: "8", "aria-label": "Edited arguments (JSON)", spellcheck: "false" });
+  editBox.value = argsText;
+  const editPanel = el("div", { class: "edit" },
+    el("div", { class: "meta", text: "Edit the arguments as JSON. Claude is told you changed them." }),
+    editBox,
+  );
+
+  const approve = el("button", { class: "approve", type: "button", text: "Approve" });
+  const reject = el("button", { class: "reject", type: "button", text: "Reject" });
+  const edit = el("button", { type: "button", text: "Edit arguments" });
+  const buttons = [approve, reject, edit];
+
+  const decide = async (body) => {
+    buttons.forEach((b) => (b.disabled = true));
+    try {
+      await call(`/runs/${encodeURIComponent(run.id)}/approval`, { method: "POST", body: JSON.stringify(body) });
+      setStatus(body.approved ? "Approved. The run is resuming." : "Rejected. The run is resuming without the action.");
+      node.remove();  // drop just this card, so comments typed on other cards are kept
+      if (!document.querySelector("#queue .card")) {
+        $("queue").replaceChildren(el("div", { class: "empty", text: "Nothing is waiting for approval." }));
+      }
+      await load();
+    } catch (err) {
+      setStatus(err.message, true);
+      buttons.forEach((b) => (b.disabled = false));
+    }
+  };
+
+  approve.addEventListener("click", () => {
+    const body = { approved: true, comment: comment.value.trim() };
+    if (editPanel.classList.contains("open")) {
+      try { body.edited_input = JSON.parse(editBox.value); }
+      catch { setStatus("The edited arguments are not valid JSON.", true); return; }
+      if (body.edited_input === null || typeof body.edited_input !== "object" || Array.isArray(body.edited_input)) {
+        setStatus("The edited arguments must be a JSON object.", true); return;
+      }
+    }
+    decide(body);
+  });
+  reject.addEventListener("click", () => {
+    if (!comment.value.trim()) { setStatus("Add a comment saying why, so the agent can adjust.", true); comment.focus(); return; }
+    decide({ approved: false, comment: comment.value.trim() });
+  });
+  edit.addEventListener("click", () => {
+    const open = editPanel.classList.toggle("open");
+    edit.textContent = open ? "Cancel edit" : "Edit arguments";
+    approve.textContent = open ? "Approve with edits" : "Approve";
+    if (!open) editBox.value = argsText;
+  });
+
+  const node = el("div", { class: "card", id: `run-${run.id}` },
+    el("div", { class: "goal", text: run.goal }),
+    el("div", { class: "row" },
+      el("span", { class: "tool", text: String(req.tool || "?") }),
+      el("span", { class: `badge risk-${risk}`, text: `${risk} risk` }),
+      el("span", { class: "meta", text: `run ${run.id.slice(0, 8)} · waiting since ${new Date(run.updated_at).toLocaleString()}` }),
+    ),
+    req.rationale ? el("div", { class: "why", text: req.rationale }) : "",
+    el("pre", { text: argsText }),
+    comment,
+    editPanel,
+    el("div", { class: "row actions" }, approve, reject, edit),
+  );
+  return node;
+}
+
+function renderRecent(runs) {
+  const body = $("recent");
+  body.replaceChildren();
+  for (const run of runs) {
+    body.append(el("tr", {},
+      el("td", { class: `st-${run.status}`, text: run.status.replace("_", " ") }),
+      el("td", { class: "goalcell", text: run.goal }),
+      el("td", { class: "meta", text: new Date(run.updated_at).toLocaleString() }),
+    ));
+  }
+}
+
+function signIn(value) {
+  token = value;
+  sessionStorage.setItem(KEY, token);
+  $("login").classList.add("hidden");
+  $("signedin").classList.remove("hidden");
+  load(true);
+  clearInterval(timer);
+  timer = setInterval(load, 10000);
+}
+
+function signOut() {
+  token = "";
+  sessionStorage.removeItem(KEY);
+  clearInterval(timer);
+  queueKey = null;
+  $("login").classList.remove("hidden");
+  $("signedin").classList.add("hidden");
+  $("queue").replaceChildren(el("div", { class: "empty", text: "Sign in with an API token to see runs." }));
+  $("recent").replaceChildren();
+}
+
+$("login").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const value = $("token").value.trim();
+  $("token").value = "";
+  if (value) signIn(value);
+});
+$("signout").addEventListener("click", () => { signOut(); setStatus("Signed out."); });
+$("refresh").addEventListener("click", () => load(true));
+if (token) signIn(token);
+</script>
+</body>
+</html>

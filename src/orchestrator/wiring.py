@@ -12,6 +12,7 @@ from orchestrator.graph import build_graph
 from orchestrator.hitl import ApprovalPolicy
 from orchestrator.llm import ClaudeLLM
 from orchestrator.memory import RedisMemory
+from orchestrator.notify import WebhookNotifier
 from orchestrator.runner import Orchestrator
 from orchestrator.tools import default_registry
 
@@ -52,4 +53,11 @@ def get_orchestrator() -> Orchestrator:
         step_log=store,
         checkpointer=redis_checkpointer(settings.redis_url),
     )
-    return Orchestrator(graph, store, settings.max_iterations)
+    notifier = None
+    if settings.approval_webhook_url:
+        notifier = WebhookNotifier(
+            settings.approval_webhook_url,
+            secret=settings.approval_webhook_secret,
+            base_url=settings.public_base_url,
+        )
+    return Orchestrator(graph, store, settings.max_iterations, notifier=notifier)
