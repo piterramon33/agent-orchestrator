@@ -62,6 +62,10 @@ class Run(Base):
     )
     # {model: {"input_tokens": n, "output_tokens": n, "cache_read_input_tokens": n, ...}}
     usage: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
+    # added in migration 0003: when the pending approval was requested (for wait-time metrics)
+    approval_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     @property
     def tokens_used(self) -> int:
@@ -97,6 +101,8 @@ class Approval(Base):
     comment: Mapped[str] = mapped_column(Text, default="")
     edited_input: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True)
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    # added in migration 0003; empty for decisions recorded before it
+    requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ToolExecution(Base):
@@ -130,6 +136,20 @@ def total_tokens(usage: dict[str, Any] | None) -> int:
     return sum(
         int(counts.get(field) or 0) for counts in (usage or {}).values() for field in USAGE_FIELDS
     )
+
+
+# A cache read costs about a tenth of a normal input token, so the budget counts it that way.
+CACHE_READ_WEIGHT_DIVISOR = 10
+
+
+def budget_tokens(usage: dict[str, Any] | None) -> int:
+    """What the run's token budget is measured in: all tokens, cache reads at a tenth."""
+    total = 0
+    for counts in (usage or {}).values():
+        for field in USAGE_FIELDS:
+            n = int(counts.get(field) or 0)
+            total += n // CACHE_READ_WEIGHT_DIVISOR if field == "cache_read_input_tokens" else n
+    return total
 
 
 def make_engine(url: str) -> Engine:
@@ -236,6 +256,10 @@ class RunStore:
         run = self.get_run(run_id)
         return run.tokens_used if run else 0
 
+    def budget_used(self, run_id: str) -> int:
+        run = self.get_run(run_id)
+        return budget_tokens(run.usage) if run else 0
+
     # -- tool execution ledger ----------------------------------------------------------------
 
     def begin_tool_execution(
@@ -336,7 +360,11 @@ class RunStore:
     # -- approvals ----------------------------------------------------------------------------
 
     def record_approval(
-        self, run_id: str, request: dict[str, Any], decision: dict[str, Any]
+        self,
+        run_id: str,
+        request: dict[str, Any],
+        decision: dict[str, Any],
+        requested_at: datetime | None = None,
     ) -> bool:
         """Record a decision once per tool call; a retried task does not record it twice."""
         with self.Session.begin() as s:
@@ -357,6 +385,7 @@ class RunStore:
                     reviewer=decision.get("reviewer", "anonymous"),
                     comment=decision.get("comment", ""),
                     edited_input=decision.get("edited_input"),
+                    requested_at=requested_at,
                 )
             )
         return True

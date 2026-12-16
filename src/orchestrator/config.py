@@ -1,8 +1,16 @@
-"""Runtime settings, read from ORCH_* environment variables (or a .env file)."""
+"""Runtime settings, read from ORCH_* environment variables, a .env file, or secret files.
 
+Any setting can also come from a file named after its variable (lower case is fine) in the
+directory ORCH_SECRETS_DIR points to, e.g. /run/secrets/orch_api_tokens. That is how Docker
+secrets reach the app in production (see deploy/), so tokens and keys stay out of the
+environment and out of .env files.
+"""
+
+import os
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
@@ -12,26 +20,36 @@ class Settings(BaseSettings):
     effort: str = "high"
     max_tokens: int = 16000
     max_iterations: int = 12
+    # Claude API key. When empty, the SDK reads ANTHROPIC_API_KEY from the environment.
+    anthropic_api_key: str = ""
 
     redis_url: str = "redis://localhost:6379/0"
     database_url: str = "postgresql+psycopg://orchestrator:orchestrator@localhost:5432/orchestrator"
+    # When set, replaces the password in database_url (so the URL itself holds no secret).
+    database_password: str = ""
     celery_broker_url: str = "redis://localhost:6379/1"
     celery_result_backend: str = "redis://localhost:6379/2"
 
     workspace_dir: str = "./workspace"
     memory_ttl_seconds: int = 7 * 24 * 3600
 
-    # API auth: comma-separated "name:token" pairs, e.g. "alice:s3cret,bob:0ther".
+    # API auth: comma-separated "name:token[:roles]" entries, e.g. "alice:s3cret,bob:0ther".
     # With none set the API refuses every request except /health, unless auth_disabled is true.
     api_tokens: str = ""
     auth_disabled: bool = False
     # Whoever started a run may not approve its actions, unless this is true (single-user setups).
     allow_self_approval: bool = False
+    # Bearer token for GET /metrics. With none set, /metrics answers 503 (it never runs open).
+    metrics_token: str = ""
 
     # A run waiting for approval expires after this many seconds (0 = never).
     approval_ttl_seconds: int = 24 * 3600
-    # Stop a run once it has used this many Claude tokens in total (0 = no limit).
+    # Stop a run once it has used this many Claude tokens (0 = no limit). Cache reads count
+    # as a tenth of a token each, because that is roughly what they cost.
     run_token_budget: int = 2_000_000
+    # One task (a run until it finishes or pauses) is stopped after this many seconds and the
+    # run marked failed; it can be continued with replay.
+    task_time_limit_seconds: int = 30 * 60
 
     # Approval notifications: POST a JSON event here when a run pauses for approval.
     # With a secret set, requests are signed (X-Orchestrator-Signature: sha256=<hmac>).
@@ -40,7 +58,20 @@ class Settings(BaseSettings):
     # Public address of this API, used for links in notifications.
     public_base_url: str = "http://localhost:8000"
 
+    # Logging: "text" for people, "json" for log collectors (one JSON object per line).
+    log_format: str = "text"
+    log_level: str = "INFO"
+
+    @property
+    def database_dsn(self) -> str:
+        """database_url with database_password applied, if one is set."""
+        if not self.database_password:
+            return self.database_url
+        url = make_url(self.database_url).set(password=self.database_password)
+        return url.render_as_string(hide_password=False)
+
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    secrets_dir = os.environ.get("ORCH_SECRETS_DIR") or None
+    return Settings(_secrets_dir=secrets_dir)

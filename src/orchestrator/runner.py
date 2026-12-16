@@ -98,10 +98,18 @@ class Orchestrator:
         if run is None:
             raise KeyError(run_id)
         if not self.store.transition(run_id, ENTERABLE, status="running", error=None):
-            return self._current(run_id)  # cancelled, or another task already moved it on
+            # Cancelled, or another task already moved it on (e.g. a redelivered task).
+            log.info(
+                "start ignored: run is %s",
+                run.status,
+                extra={"event": "run.start_ignored", "status": run.status},
+            )
+            return self._current(run_id)
         if self._has_checkpoint(run_id):
             graph_input = None  # a retried task: carry on from the latest checkpoint
+            log.info("run continues from its checkpoint", extra={"event": "run.restarted"})
         else:
+            log.info("run started", extra={"event": "run.started"})
             graph_input = initial_state(run_id, run.goal, run.memory_namespace, self.max_iterations)
         return self._drive(run_id, graph_input, self.config(run_id))
 
@@ -122,7 +130,10 @@ class Orchestrator:
         if not self._decision_is_current(run_id, request, decision.get("tool_use_id")):
             # A redelivered task for an earlier approval: the run has paused again since, for
             # another tool call. Applying this decision there would approve the wrong action.
-            log.warning("run %s: ignoring a stale decision", run_id)
+            log.warning(
+                "ignoring a stale decision",
+                extra={"event": "approval.stale", "run_id": run_id},
+            )
             return self._current(run_id)
         checked = ApprovalDecision.model_validate(decision).model_dump()
         if not self.store.transition(
@@ -131,11 +142,25 @@ class Orchestrator:
             status="running",
             pending_approval=None,
             approval_expires_at=None,
+            approval_requested_at=None,
             error=None,
         ):
             return self._current(run_id)
         if request is not None:
-            self.store.record_approval(run_id, request, checked)  # once, even on a retry
+            # Once, even on a retry.
+            if self.store.record_approval(
+                run_id, request, checked, requested_at=run.approval_requested_at
+            ):
+                log.info(
+                    "approval decided",
+                    extra={
+                        "event": "approval.decided",
+                        "run_id": run_id,
+                        "tool": request.get("tool"),
+                        "approved": checked["approved"],
+                        "reviewer": checked["reviewer"],
+                    },
+                )
         # A retry after the decision was already applied has no interrupt left to answer.
         graph_input = Command(resume=checked) if self._pending_interrupt(run_id) else None
         return self._drive(run_id, graph_input, self.config(run_id))
@@ -169,8 +194,10 @@ class Orchestrator:
             final_answer=None,
             pending_approval=None,
             approval_expires_at=None,
+            approval_requested_at=None,
         ):
             return self._current(run_id)
+        log.info("run replayed", extra={"event": "run.replayed", "run_id": run_id})
         self.store.record_step(
             run_id,
             "replay",
@@ -217,12 +244,14 @@ class Orchestrator:
         except BudgetExceeded as exc:
             message = str(exc)
             if self.store.transition(run_id, {"running"}, status="budget_exceeded", error=message):
+                self._log_finished(run_id, "budget_exceeded")
                 return RunOutcome(run_id, "budget_exceeded", error=message)
             return self._settle_after_cancel(run_id)
         except Exception as exc:  # the step log already holds the traceback
-            log.exception("run %s failed", run_id)
+            log.exception("run failed", extra={"event": "run.error", "run_id": run_id})
             message = f"{type(exc).__name__}: {exc}"
             if self.store.transition(run_id, {"running"}, status="failed", error=message):
+                self._log_finished(run_id, "failed")
                 return RunOutcome(run_id, "failed", error=message)
             return self._settle_after_cancel(run_id)
 
@@ -230,17 +259,23 @@ class Orchestrator:
         interrupts = [i for task in snapshot.tasks for i in task.interrupts]
         if interrupts:
             request = interrupts[0].value
+            now = datetime.now(UTC)
             expires = None
             if self.approval_ttl_seconds > 0:
-                expires = datetime.now(UTC) + timedelta(seconds=self.approval_ttl_seconds)
+                expires = now + timedelta(seconds=self.approval_ttl_seconds)
             if not self.store.transition(
                 run_id,
                 {"running"},
                 status="awaiting_approval",
                 pending_approval=request,
                 approval_expires_at=expires,
+                approval_requested_at=now,
             ):
                 return self._settle_after_cancel(run_id)
+            log.info(
+                "run paused for approval",
+                extra={"event": "run.paused", "run_id": run_id, "tool": request.get("tool")},
+            )
             self._notify(run_id, request)
             return RunOutcome(run_id, "awaiting_approval", pending_approval=request)
 
@@ -251,9 +286,23 @@ class Orchestrator:
         answer = values.get("final_answer")
         if not self.store.transition(run_id, {"running"}, status=status, final_answer=answer):
             return self._settle_after_cancel(run_id)
+        self._log_finished(run_id, status)
         return RunOutcome(run_id, status, final_answer=answer)
 
     # -- helpers --------------------------------------------------------------------------------
+
+    def _log_finished(self, run_id: str, status: str) -> None:
+        run = self.store.get_run(run_id)
+        log.info(
+            "run %s",
+            status,
+            extra={
+                "event": "run.finished",
+                "run_id": run_id,
+                "status": status,
+                "tokens_used": run.tokens_used if run else None,
+            },
+        )
 
     def _current(self, run_id: str) -> RunOutcome:
         run = self.store.get_run(run_id)
@@ -290,6 +339,7 @@ class Orchestrator:
     def _finish_cancel(self, run_id: str) -> RunOutcome:
         if self.store.transition(run_id, {"cancelling"}, status="cancelled"):
             self.store.record_step(run_id, "cancel", "marker", input={"stopped": "between steps"})
+            self._log_finished(run_id, "cancelled")
         return self._current(run_id)
 
     def _settle_after_cancel(self, run_id: str) -> RunOutcome:
@@ -305,4 +355,7 @@ class Orchestrator:
             run = self.store.get_run(run_id)
             self.notifier.approval_requested(run_id, run.goal if run else "", request)
         except Exception:  # a notification must never fail the run
-            log.exception("approval notification for run %s failed", run_id)
+            log.exception(
+                "approval notification failed",
+                extra={"event": "notify.error", "run_id": run_id},
+            )

@@ -112,7 +112,7 @@ class BudgetExceeded(RuntimeError):
 class UsageLedger(Protocol):
     def add_usage(self, run_id: str, model: str, usage: dict[str, Any]) -> int: ...
 
-    def tokens_used(self, run_id: str) -> int: ...
+    def budget_used(self, run_id: str) -> int: ...
 
 
 class ToolLedger(Protocol):
@@ -240,7 +240,7 @@ def build_graph(
         """Every Claude call goes through here: enforce the budget, then record the usage."""
         run_id = state["run_id"]
         if usage is not None and token_budget:
-            used = usage.tokens_used(run_id)
+            used = usage.budget_used(run_id)
             if used >= token_budget:
                 raise BudgetExceeded(f"token budget used up: {used:,} of {token_budget:,}")
         response = llm.complete(**kwargs)

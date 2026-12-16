@@ -198,15 +198,31 @@ def test_usage_is_recorded_per_model_and_the_budget_stops_the_run(registry, memo
         reflect("finish", answer="never reached"),
     )
     run = store.create_run("compute")
-    outcome = _orchestrator(llm, registry, memory, store, token_budget=100).start(run.id)
+    outcome = _orchestrator(llm, registry, memory, store, token_budget=85).start(run.id)
 
+    # The budget counts the 20 cache reads as 2: 40 + 10 + 2 + 30 + 5 = 87.
     assert outcome.status == "budget_exceeded"
-    assert "105 of 100" in outcome.error
+    assert "87 of 85" in outcome.error
     saved = store.get_run(run.id)
-    assert saved.tokens_used == 105
+    assert saved.tokens_used == 105  # what is reported stays the raw total
     assert saved.usage["claude-opus-5-5"]["cache_read_input_tokens"] == 20
     assert saved.usage["claude-sonnet-5-5"]["input_tokens"] == 30
     assert len(llm.calls) == 2  # the reflect call was refused before it was sent
+
+
+def test_cache_reads_count_as_a_tenth_of_the_budget(registry, memory, store):
+    llm = ScriptedLLM().push(
+        replace(plan("a"), usage={"input_tokens": 10, "cache_read_input_tokens": 500}),
+        ScriptedLLM.say("done"),
+        reflect("finish", answer="2"),
+    )
+    run = store.create_run("compute")
+    # 510 tokens in all, but only 60 against the budget: the run is not stopped.
+    outcome = _orchestrator(llm, registry, memory, store, token_budget=100).start(run.id)
+
+    assert outcome.status == "completed"
+    assert store.get_run(run.id).tokens_used == 510
+    assert store.budget_used(run.id) == 60
 
 
 # -- approval expiry ----------------------------------------------------------------------------

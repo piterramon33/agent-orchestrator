@@ -6,6 +6,8 @@ import atexit
 import contextlib
 from functools import lru_cache
 
+import anthropic
+
 from orchestrator.config import Settings, get_settings
 from orchestrator.db import RunStore
 from orchestrator.graph import build_graph
@@ -31,7 +33,7 @@ def redis_checkpointer(url: str):
 
 @lru_cache
 def get_store() -> RunStore:
-    return RunStore.from_url(get_settings().database_url)
+    return RunStore.from_url(get_settings().database_dsn)
 
 
 @lru_cache
@@ -46,7 +48,13 @@ def get_orchestrator() -> Orchestrator:
     registry = get_registry()
     store = get_store()
     graph = build_graph(
-        llm=ClaudeLLM(settings.model, settings.effort, settings.max_tokens),
+        llm=ClaudeLLM(
+            settings.model,
+            settings.effort,
+            settings.max_tokens,
+            # From a secret file in production; otherwise the SDK reads ANTHROPIC_API_KEY.
+            client=anthropic.Anthropic(api_key=settings.anthropic_api_key or None),
+        ),
         registry=registry,
         memory=RedisMemory.from_url(settings.redis_url, settings.memory_ttl_seconds),
         policy=ApprovalPolicy(registry),

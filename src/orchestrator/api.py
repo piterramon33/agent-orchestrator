@@ -1,23 +1,35 @@
 """HTTP API. Creates runs, exposes the step log, and takes human approval decisions.
 
-Every route except /health needs `Authorization: Bearer <token>` (see auth.py).
+Every route except /health, /ready and the review page needs `Authorization: Bearer <token>`
+(see auth.py); /metrics needs its own token, ORCH_METRICS_TOKEN.
 
 uvicorn orchestrator.api:app --reload
 """
 
 from __future__ import annotations
 
+import hmac
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import AfterValidator, BaseModel, Field
+from sqlalchemy import text
 
+from orchestrator import logs
 from orchestrator.auth import AuthConfig, Principal, get_auth_config, get_principal, require
+from orchestrator.config import get_settings
 from orchestrator.db import RunStore
 from orchestrator.hitl import ApprovalDecision
+from orchestrator.metrics import HttpMetrics, RunMetrics
 from orchestrator.runner import ACTIVE, cancel_run
 from orchestrator.tools.registry import ToolRegistry
 
@@ -147,8 +159,54 @@ class ReplayRequest(BaseModel):
 
 # --- app ---------------------------------------------------------------------------------------
 
-app = FastAPI(title="Agent Orchestrator", version="0.1.0")
+log = logging.getLogger("orchestrator.http")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    logs.configure(settings.log_format, settings.log_level)
+    yield
+
+
+app = FastAPI(title="Agent Orchestrator", version="0.1.0", lifespan=lifespan)
 api = APIRouter(dependencies=[Depends(get_principal)])  # everything here needs a token
+http_metrics = HttpMetrics()
+
+
+@app.middleware("http")
+async def observe_requests(request: Request, call_next):
+    """Request id, one log line and HTTP metrics per request. Logs the route template (never
+    the query string or headers), so no token or run content ends up in the logs."""
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    if len(request_id) > 64 or not request_id.isascii():
+        request_id = uuid.uuid4().hex
+    started = time.perf_counter()
+    with logs.bind(request_id=request_id):
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+        finally:
+            seconds = time.perf_counter() - started
+            route = getattr(request.scope.get("route"), "path", "unmatched")
+            http_metrics.observe(request.method, route, status_code, seconds)
+            if route not in {"/health", "/ready", "/metrics"}:
+                log.info(
+                    "%s %s %s",
+                    request.method,
+                    route,
+                    status_code,
+                    extra={
+                        "event": "http.request",
+                        "method": request.method,
+                        "route": route,
+                        "status": status_code,
+                        "duration_ms": round(seconds * 1000, 1),
+                    },
+                )
+    response.headers["x-request-id"] = request_id
+    return response
 
 
 def _run_or_404(store: RunStore, run_id: str):
@@ -185,7 +243,77 @@ def review_page() -> HTMLResponse:
 
 @app.get("/health")
 def health() -> dict[str, str]:
+    """Liveness: the process answers. Does not touch the database or Redis."""
     return {"status": "ok"}
+
+
+def _check_database() -> None:
+    with get_store().engine.connect() as conn:
+        conn.execute(text("select 1"))
+
+
+def _check_redis() -> None:
+    import redis
+
+    client = redis.Redis.from_url(get_settings().redis_url, socket_timeout=2)
+    try:
+        client.ping()
+    finally:
+        client.close()
+
+
+def get_readiness_checks() -> dict[str, Callable[[], None]]:
+    return {"database": _check_database, "redis": _check_redis}
+
+
+@app.get("/ready")
+def ready(checks: dict[str, Callable[[], None]] = Depends(get_readiness_checks)):
+    """Readiness: the database and Redis answer. 503 (with which one failed) otherwise."""
+    results: dict[str, str] = {}
+    for name, check in checks.items():
+        try:
+            check()
+            results[name] = "ok"
+        except Exception as exc:
+            log.warning(
+                "readiness check failed", extra={"check": name, "error": type(exc).__name__}
+            )
+            results[name] = "unavailable"
+    ok = all(v == "ok" for v in results.values())
+    return JSONResponse(
+        {"status": "ok" if ok else "unavailable", "checks": results},
+        status_code=status.HTTP_200_OK if ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
+def get_metrics_token() -> str:
+    return get_settings().metrics_token
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics(
+    authorization: str | None = Header(default=None),
+    token: str = Depends(get_metrics_token),
+    store: RunStore = Depends(get_store),
+) -> Response:
+    """Prometheus metrics. Needs `Authorization: Bearer <ORCH_METRICS_TOKEN>`; with no metrics
+    token configured it answers 503 rather than running open."""
+    if not token:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "metrics are off: set ORCH_METRICS_TOKEN"
+        )
+    scheme, _, presented = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        presented.strip().encode(), token.encode()
+    ):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            "invalid metrics token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    store.expire_overdue()
+    body = generate_latest(http_metrics.registry) + generate_latest(RunMetrics(store))
+    return Response(body, media_type=CONTENT_TYPE_LATEST)
 
 
 @api.get("/tools")
