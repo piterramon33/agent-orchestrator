@@ -240,3 +240,40 @@ def test_an_approval_that_expires_cannot_be_resumed(llm, registry, memory, store
     assert store.get_run(run.id).status == "expired"
     assert orch.resume(run.id, {"approved": True}).status == "expired"
     assert _outbox() == []
+
+
+# -- task time limits and runs whose task is gone ---------------------------------------------
+
+
+def test_the_soft_time_limit_fails_the_run(registry, memory, store):
+    from billiard.exceptions import SoftTimeLimitExceeded
+
+    def time_up():
+        raise SoftTimeLimitExceeded()
+
+    llm = HookedLLM(at=1, hook=time_up).push(plan("a"), ScriptedLLM.say("never reached"))
+    run = store.create_run("slow")
+    outcome = _orchestrator(llm, registry, memory, store).start(run.id)
+
+    assert outcome.status == "failed"
+    assert "SoftTimeLimitExceeded" in outcome.error
+
+
+def test_runs_whose_task_stopped_are_settled(store):
+    stuck = store.create_run("killed mid-run")
+    stopping = store.create_run("cancel asked, then killed")
+    busy = store.create_run("still going")
+    moves = ((stuck.id, "running"), (stopping.id, "cancelling"), (busy.id, "running"))
+    for run_id, status in moves:
+        assert store.transition(run_id, {"queued"}, status=status)
+
+    later = _now() + timedelta(seconds=600)
+    with store.Session.begin() as s:  # `busy` was updated a moment before the check
+        s.get(type(stuck), busy.id).updated_at = later - timedelta(seconds=30)
+
+    assert store.fail_abandoned(quiet_seconds=300, now=later) == 2
+    assert store.get_run(stuck.id).status == "failed"
+    assert "replay continues it" in store.get_run(stuck.id).error
+    assert store.get_run(stopping.id).status == "cancelled"
+    assert store.get_run(busy.id).status == "running"
+    assert store.fail_abandoned(quiet_seconds=300, now=later) == 0

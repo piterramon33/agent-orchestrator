@@ -80,8 +80,8 @@ services:
   worker:
     <<: *app
     command: ["celery", "-A", "orchestrator.worker", "worker", "--loglevel=info", "--concurrency=4"]
-    # A running task gets two minutes to finish; past that it is redelivered on the next start
-    # and continues from its last checkpoint.
+    # A running task gets two minutes to finish when the worker is stopped. A run still in
+    # progress after that continues about an hour later, when the broker re-delivers its task.
     stop_grace_period: 120s
     healthcheck:
       test: ["CMD-SHELL", "celery -A orchestrator.worker inspect ping -d celery@$$HOSTNAME -t 5"]

@@ -5,11 +5,13 @@ human, so a paused run holds no worker. Start it with:
 
     celery -A orchestrator.worker worker --loglevel=info
 
-Delivery is at-least-once: a task is acknowledged only after it returns, so a worker that dies
-mid-run has its task delivered again, and the runner picks the run up from its last checkpoint.
-The Redis broker also re-delivers any task left unacknowledged for `visibility_timeout`, so that
-timeout is set well above the task time limit: otherwise a long run still in progress would be
-handed to a second worker.
+Delivery is at-least-once: a task is acknowledged only after it returns. If the pool process
+running it dies, the task is requeued at once and the runner continues the run from its last
+checkpoint. If the whole worker is killed, the Redis broker re-delivers the task after
+`visibility_timeout` (about 70 minutes by default), which is set well above the task time limit
+so that a long run still in progress is never handed to a second worker; the re-delivered task
+continues the run. A task that hits its hard time limit is acknowledged and not retried; the API
+marks such a run failed once the re-delivery window has passed (see config.task_limits).
 """
 
 from __future__ import annotations
@@ -21,23 +23,14 @@ from celery import Celery
 from celery.signals import setup_logging
 
 from orchestrator import logs
-from orchestrator.config import get_settings
+from orchestrator.config import get_settings, task_limits
 
 log = logging.getLogger(__name__)
 
 _settings = get_settings()
 
 
-def broker_timeouts(time_limit_seconds: int) -> dict[str, int]:
-    """Soft limit (the run is marked failed), hard limit (the process is killed), and how long
-    the broker waits before re-delivering an unacknowledged task. A task can sit reserved behind
-    a running one for up to a full time limit before it starts, hence twice the hard limit."""
-    soft = max(60, time_limit_seconds)
-    hard = soft + 60
-    return {"soft": soft, "hard": hard, "visibility": 2 * hard + 300}
-
-
-_limits = broker_timeouts(_settings.task_time_limit_seconds)
+_limits = task_limits(_settings.task_time_limit_seconds)
 
 celery_app = Celery(
     "orchestrator",

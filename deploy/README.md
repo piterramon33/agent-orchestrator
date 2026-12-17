@@ -49,13 +49,19 @@ Non-secret settings (model, budgets, approval expiry, webhook URL) go in
 
 ## Updating
 
+Update when no run is executing: the worker gives a running task two minutes to finish, and a
+run still going after that waits about an hour, until the broker re-delivers its task, before it
+continues. Runs waiting for approval are not affected.
+
 ```bash
+curl -s "https://your.domain/runs?status=running" -H "authorization: Bearer $TOKEN"   # want []
 git pull
 docker compose -f deploy/compose.prod.yml up -d --build
 ```
 
-Database migrations run when the new containers start. A run that was executing when the worker
-stopped is picked up again from its last checkpoint.
+Database migrations run when the new containers start. A run that was cut off continues on
+its own once its task is re-delivered; if it shows as `failed` instead, continue it from its last
+checkpoint with `POST /runs/<id>/replay`.
 
 ## Backups
 

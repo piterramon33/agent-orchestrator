@@ -10,9 +10,8 @@ from fastapi.testclient import TestClient
 from test_api import BOB, EMAIL, EVE, InlineDispatcher, as_
 
 from orchestrator import api, auth, logs
-from orchestrator.config import Settings
+from orchestrator.config import Settings, task_limits
 from orchestrator.llm import ScriptedLLM
-from orchestrator.worker import broker_timeouts
 
 METRICS = "metrics-token-0123456789"
 
@@ -208,7 +207,10 @@ def test_settings_read_secret_files(tmp_path, monkeypatch):
 
 
 def test_the_broker_waits_longer_than_any_task_can_run():
-    limits = broker_timeouts(30 * 60)
+    limits = task_limits(30 * 60)
+    settings = Settings(_env_file=None, task_time_limit_seconds=30 * 60)
+    # A killed worker's task comes back before the API gives up on its run.
+    assert settings.abandoned_after_seconds > limits["visibility"]
     assert limits["soft"] < limits["hard"]
     # A task can wait reserved for one full run, then run for another, before it is acked.
     assert limits["visibility"] > 2 * limits["hard"]

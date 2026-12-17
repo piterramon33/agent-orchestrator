@@ -63,12 +63,38 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     @property
+    def abandoned_after_seconds(self) -> int:
+        """A run still `running` this long after its last update has no task left on it.
+
+        Longer than the broker's re-delivery window: a task whose worker was killed comes back
+        within that window and continues the run itself. Settling the run any sooner would let
+        a `replay` and that re-delivered task drive the same run at once.
+        """
+        return task_limits(self.task_time_limit_seconds)["visibility"] + 300
+
+    @property
     def database_dsn(self) -> str:
         """database_url with database_password applied, if one is set."""
         if not self.database_password:
             return self.database_url
         url = make_url(self.database_url).set(password=self.database_password)
         return url.render_as_string(hide_password=False)
+
+
+def task_limits(time_limit_seconds: int) -> dict[str, int]:
+    """Celery limits for one task, in seconds.
+
+    soft:       the task is interrupted and the run marked failed.
+    hard:       the worker process is killed. Celery then acknowledges the task, so it is not
+                retried; the API marks the run failed once it has been quiet for longer than
+                that and the re-delivery window (Settings.abandoned_after_seconds).
+    visibility: how long the Redis broker waits before re-delivering a task that was never
+                acknowledged (its worker was killed outright). A task can sit reserved behind
+                a running one for up to a full hard limit before it starts, hence twice that.
+    """
+    soft = max(60, time_limit_seconds)
+    hard = soft + 60
+    return {"soft": soft, "hard": hard, "visibility": 2 * hard + 300}
 
 
 @lru_cache

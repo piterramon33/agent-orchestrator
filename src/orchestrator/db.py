@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import (
@@ -238,6 +238,36 @@ class RunStore:
         )
         with self.Session.begin() as s:
             return s.execute(stmt).rowcount
+
+    def fail_abandoned(self, quiet_seconds: int, now: datetime | None = None) -> int:
+        """Settle runs that no task is working on any more. Returns how many it settled.
+
+        A task moves its run to `running` when it starts and updates it on every Claude call, and
+        no task runs longer than its hard time limit. A run still `running` (or `cancelling`)
+        after `quiet_seconds` without an update therefore lost its task: the worker was killed,
+        or the task hit its hard limit. It becomes `failed` (`cancelled` if a cancel was asked
+        for); `replay` continues it from its last checkpoint.
+        """
+        now = now or _now()
+        cutoff = now - timedelta(seconds=quiet_seconds)
+        message = (
+            "the task running this run stopped without finishing (worker stopped or task time "
+            "limit reached); replay continues it from its last checkpoint"
+        )
+        settle = {"running": ("failed", message), "cancelling": ("cancelled", None)}
+        settled = 0
+        with self.Session.begin() as s:
+            for current, (new_status, error) in settle.items():
+                values: dict[str, Any] = {"status": new_status, "updated_at": now}
+                if error:
+                    values["error"] = error
+                stmt = (
+                    update(Run)
+                    .where(Run.status == current, Run.updated_at < cutoff)
+                    .values(**values)
+                )
+                settled += s.execute(stmt).rowcount
+        return settled
 
     def add_usage(self, run_id: str, model: str, usage: dict[str, Any]) -> int:
         """Add one Claude call's token counts to the run; returns the run's new total."""

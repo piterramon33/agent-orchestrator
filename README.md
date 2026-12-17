@@ -125,10 +125,17 @@ Also `budget_exceeded`, `expired` (nobody decided in time), and `cancelling` →
   `ORCH_RUN_TOKEN_BUDGET` tokens (2,000,000 by default), it stops as `budget_exceeded`. Cache
   reads cost about a tenth of normal input, so the budget counts them as a tenth of a token;
   `tokens_used` still reports every token.
-- **Time limit.** One task (a run until it finishes or pauses) is stopped after
-  `ORCH_TASK_TIME_LIMIT_SECONDS` (30 minutes) and the run marked `failed`; `replay` continues it.
-  The broker waits longer than that before it re-delivers an unfinished task, so a long run is
-  never picked up by a second worker while the first is still on it.
+- **Time limit.** One task (a run until it finishes or pauses) is interrupted after
+  `ORCH_TASK_TIME_LIMIT_SECONDS` (30 minutes) and the run marked `failed`; `replay` continues it
+  from its last checkpoint. A minute later the worker process is killed if it is still busy (for
+  example, inside a Claude call). The broker waits longer than any task can run before it
+  re-delivers an unfinished one, so a long run is never picked up by a second worker while the
+  first is still on it.
+- **Runs whose task is gone.** If the worker is killed mid-run, the broker re-delivers the task
+  about 70 minutes later and the run continues from its last checkpoint. A task that hits the
+  hard limit is not re-delivered: once its run has been `running` without an update for longer
+  than that window (about 75 minutes by default), the API marks it `failed` (or `cancelled`, if a
+  cancel was pending) and `replay` continues it.
 - **Status changes are atomic.** Two approvals at once queue one resume, and a worker that
   finishes late never overwrites a cancellation or an expiry.
 
@@ -170,8 +177,10 @@ threshold if you also want approval for `MEDIUM` tools.
   applies the Alembic migrations on startup (one at a time, under an advisory lock). A database
   created before migrations existed is adopted as it is, and its rows are kept.
 - **Celery**: `start_run`, `resume_run`, `replay_run`. A run paused for approval holds no worker;
-  the approval request goes into Postgres and the resume is a new task. Tasks are `acks_late`, so
-  a run on a crashed worker is redelivered and continues from its last checkpoint.
+  the approval request goes into Postgres and the resume is a new task. Tasks are `acks_late`:
+  if the process running one dies, it is requeued at once and the run continues from its last
+  checkpoint. If the whole worker is stopped mid-run, the broker re-delivers the task later, as
+  described under [Safety limits](#safety-limits).
 
 ## Logs and metrics
 

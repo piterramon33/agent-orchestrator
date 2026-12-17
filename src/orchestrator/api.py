@@ -209,8 +209,18 @@ async def observe_requests(request: Request, call_next):
     return response
 
 
-def _run_or_404(store: RunStore, run_id: str):
+def _settle(store: RunStore) -> None:
+    """Expire overdue approvals and settle runs whose task is gone, before reading runs."""
     store.expire_overdue()
+    settled = store.fail_abandoned(get_settings().abandoned_after_seconds)
+    if settled:
+        log.warning(
+            "settled runs whose task stopped", extra={"event": "run.abandoned", "count": settled}
+        )
+
+
+def _run_or_404(store: RunStore, run_id: str):
+    _settle(store)
     run = store.get_run(run_id)
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"run {run_id} not found")
@@ -311,7 +321,7 @@ def metrics(
             "invalid metrics token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    store.expire_overdue()
+    _settle(store)
     body = generate_latest(http_metrics.registry) + generate_latest(RunMetrics(store))
     return Response(body, media_type=CONTENT_TYPE_LATEST)
 
@@ -355,7 +365,7 @@ def list_runs(
     store: RunStore = Depends(get_store),
 ):
     """Runs, most recently updated first. `?status=awaiting_approval` is the review queue."""
-    store.expire_overdue()
+    _settle(store)
     return store.list_runs(status_filter, limit, offset)
 
 
