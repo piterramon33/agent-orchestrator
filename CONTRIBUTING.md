@@ -54,6 +54,8 @@ The integration tests are skipped unless `ORCH_INTEGRATION=1` is set, which the 
 | Runs, step log, approvals (Postgres) | `src/orchestrator/db.py` |
 | Driving a run, resume, replay | `src/orchestrator/runner.py` |
 | HTTP API / Celery tasks | `src/orchestrator/api.py`, `src/orchestrator/worker.py` |
+| Logs and metrics | `src/orchestrator/logs.py`, `src/orchestrator/metrics.py` |
+| Production deployment | `deploy/` (Compose, Caddy, secrets, Prometheus) |
 
 ## Conventions
 
@@ -91,6 +93,14 @@ budget, so use structured outputs or `effort` instead.
 existing ones in the same PR, using `op.batch_alter_table` so it also runs on SQLite.
 `tests/test_migrations.py` fails if the migrations and the models disagree. SQLite (tests and
 the demo) builds its tables straight from the models.
+
+**Logs.** Use `logging.getLogger(__name__)` and put fields in `extra={...}` rather than in the
+message, so they become JSON keys. Name events with an `event` field (`run.paused`). Never log
+goals, tool arguments, answers, tokens or headers: logs are not behind the API's access control.
+
+**Metrics.** Run metrics are computed from Postgres in `metrics.RunMetrics`, not counted in
+memory, because runs execute in worker processes the API never sees. Label by status, node,
+model or route only, never by run id or user, to keep the number of series small.
 
 **Demo GIF.** If you change what the demo prints, regenerate `docs/demo.gif`:
 

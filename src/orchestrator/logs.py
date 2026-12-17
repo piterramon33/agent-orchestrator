@@ -87,5 +87,5 @@ def configure(fmt: str = "text", level: str = "INFO") -> None:
         logger.propagate = True
     # The API logs each request itself (with the request id), so uvicorn's access log is noise.
     logging.getLogger("uvicorn.access").disabled = True
-    for noisy in ("httpx", "httpcore", "anthropic"):
+    for noisy in ("httpx", "httpcore", "anthropic", "alembic.runtime.plugins"):
         logging.getLogger(noisy).setLevel(max(logging.WARNING, root.level))

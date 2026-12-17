@@ -11,3 +11,7 @@ htmlcov/
 dist/
 build/
 *.db
+
+# production secrets and settings (see deploy/README.md)
+deploy/secrets/
+deploy/.env

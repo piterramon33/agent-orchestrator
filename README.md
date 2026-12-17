@@ -45,7 +45,7 @@ docker compose up --build       # redis, postgres, api (:8000), worker
 To try one run against the real Claude API without Docker, put your key in `.env` and run
 `python examples/demo.py --live` (a handful of calls; pass `--goal "..."` for your own goal).
 
-Every endpoint except `/health` needs a bearer token from `ORCH_API_TOKENS`. Entries are
+Every endpoint except `/health`, `/ready` and `/metrics` needs a bearer token from `ORCH_API_TOKENS`. Entries are
 `name:token` or `name:token:roles`. The roles are `submit` (start, cancel and replay runs) and
 `approve` (decide approvals); join both with `+`, and a token with no roles gets both. The token's
 name is what the approval log records as the reviewer. Nobody can approve a run they started, so
@@ -104,6 +104,9 @@ from you. A failing webhook is logged and never blocks the run; the queue is alw
 | `POST` | `/runs/{id}/replay` | `{from_step?}`: fork after a step, or retry from the latest checkpoint |
 | `GET` | `/tools` | registered tools, risk levels and schemas |
 | `GET` | `/review` | reviewer page (the page is public; everything it does needs a token) |
+| `GET` | `/health` | liveness: the process answers (no token) |
+| `GET` | `/ready` | readiness: Postgres and Redis answer, else 503 naming the one that doesn't (no token) |
+| `GET` | `/metrics` | Prometheus metrics; needs `ORCH_METRICS_TOKEN`, and is off (503) without one |
 
 Run statuses: `queued` → `running` → `awaiting_approval` ⇄ `running` → `completed` | `max_iterations` | `failed`.
 Also `budget_exceeded`, `expired` (nobody decided in time), and `cancelling` → `cancelled`.
@@ -119,7 +122,13 @@ Also `budget_exceeded`, `expired` (nobody decided in time), and `cancelling` →
   and a human has to check.
 - **Token budget.** Every Claude call's token usage is saved on the run, per model
   (`GET /runs/{id}` shows `usage` and `tokens_used`). Once a run reaches
-  `ORCH_RUN_TOKEN_BUDGET` tokens (2,000,000 by default), it stops as `budget_exceeded`.
+  `ORCH_RUN_TOKEN_BUDGET` tokens (2,000,000 by default), it stops as `budget_exceeded`. Cache
+  reads cost about a tenth of normal input, so the budget counts them as a tenth of a token;
+  `tokens_used` still reports every token.
+- **Time limit.** One task (a run until it finishes or pauses) is stopped after
+  `ORCH_TASK_TIME_LIMIT_SECONDS` (30 minutes) and the run marked `failed`; `replay` continues it.
+  The broker waits longer than that before it re-delivers an unfinished task, so a long run is
+  never picked up by a second worker while the first is still on it.
 - **Status changes are atomic.** Two approvals at once queue one resume, and a worker that
   finishes late never overwrites a cancellation or an expiry.
 
@@ -154,13 +163,51 @@ threshold if you also want approval for `MEDIUM` tools.
   (`fallbacks="default"`); a final refusal fails the run with a clear error. The act node's
   conversation is kept append-only and verbatim (thinking blocks included) in the graph state.
 - **Redis**: graph checkpoints (`RedisSaver`, needs Redis 8+), cross-run memory notes, and the
-  Celery broker/result backend.
+  Celery broker. It runs with an append-only file on its own volume, so a crash or a forced stop
+  loses at most a second of writes. (With snapshots alone, a restart could roll Redis back to an
+  older state and bring finished tasks back into the queue.)
 - **Postgres**: `runs`, `steps`, `approvals`, `tool_executions`. Every API and worker process
   applies the Alembic migrations on startup (one at a time, under an advisory lock). A database
   created before migrations existed is adopted as it is, and its rows are kept.
 - **Celery**: `start_run`, `resume_run`, `replay_run`. A run paused for approval holds no worker;
   the approval request goes into Postgres and the resume is a new task. Tasks are `acks_late`, so
   a run on a crashed worker is redelivered and continues from its last checkpoint.
+
+## Logs and metrics
+
+`ORCH_LOG_FORMAT=json` makes the API and worker log one JSON object per line (the default,
+`text`, is for reading in a terminal). Every line logged while a run is being worked on carries
+its `run_id`, and every line in the API its `request_id` (also sent back as `X-Request-ID`). Run
+events have an `event` field: `run.started`, `run.paused`, `approval.decided`, `run.finished`
+(with `status` and `tokens_used`), `run.error`, `http.request`. Goals, tool arguments and answers
+are never logged: they stay in Postgres, behind the API's tokens.
+
+`GET /metrics` serves Prometheus metrics to whoever holds `ORCH_METRICS_TOKEN`:
+
+| Metric | |
+|---|---|
+| `orchestrator_runs{status}` | runs by current status |
+| `orchestrator_approvals_pending`, `orchestrator_approval_oldest_pending_seconds` | the review queue and how long its oldest item has waited |
+| `orchestrator_approval_wait_seconds` | histogram: request to decision |
+| `orchestrator_approvals_total{decision}` | approved and rejected |
+| `orchestrator_step_duration_seconds{node}`, `orchestrator_step_errors_total{node}` | per graph node, from the step log |
+| `orchestrator_claude_tokens_total{model,kind}` | tokens by model and kind (input, output, cache reads and writes) |
+| `orchestrator_http_requests_total`, `orchestrator_http_request_duration_seconds` | per route and status code |
+
+Run metrics are read from Postgres on every scrape, so they include runs from every worker
+process and survive restarts. See [deploy/README.md](deploy/README.md#logs-and-metrics) for
+Prometheus and example queries.
+
+## Deploying
+
+[deploy/](deploy/README.md) has a production setup for one Linux server: Caddy in front with
+automatic HTTPS, Postgres, Redis and the API on the internal network only, secrets as files
+rather than environment variables, health checks, restarts, and optional Prometheus.
+
+```bash
+cp deploy/.env.example deploy/.env && sh deploy/init-secrets.sh
+docker compose -f deploy/compose.prod.yml up -d --build
+```
 
 ## Debugging and replay
 
@@ -199,9 +246,12 @@ Tests use `ScriptedLLM`, so they make no API calls.
 ## Configuration
 
 All settings are `ORCH_*` environment variables (see [`.env.example`](.env.example) and
-[`config.py`](src/orchestrator/config.py)): model, effort, max iterations, API tokens, approval
-expiry, token budget, Redis/Postgres/Celery URLs, workspace directory. Claude credentials: `ANTHROPIC_API_KEY`, or `ant auth login` for local
-development.
+[`config.py`](src/orchestrator/config.py)): model, effort, max iterations, API and metrics
+tokens, approval expiry, token budget, task time limit, log format, Redis/Postgres/Celery URLs,
+workspace directory. Any of them can instead be a file named after the variable in the
+directory `ORCH_SECRETS_DIR` names (`/run/secrets/orch_api_tokens`, for example), which is how
+the production setup keeps secrets out of the environment. Claude credentials:
+`ORCH_ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY`, or `ant auth login` for local development.
 
 > Python 3.11–3.14 (`langgraph-checkpoint-redis` does not support 3.15 yet). The Docker image uses 3.13.
 

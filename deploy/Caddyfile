@@ -1,0 +1,18 @@
+# HTTPS in front of the API. With a public domain, Caddy gets and renews a Let's Encrypt
+# certificate by itself (ports 80 and 443 must reach this server). With ORCH_DOMAIN=localhost
+# it uses its own local certificate authority instead, for trying the stack on one machine.
+{$ORCH_DOMAIN} {
+	encode zstd gzip
+
+	# Metrics are for Prometheus on the internal network, never the internet.
+	@metrics path /metrics
+	respond @metrics 404
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+
+	reverse_proxy api:8000
+}

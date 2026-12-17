@@ -189,7 +189,10 @@ def test_metrics_report_runs_approvals_steps_and_tokens(client, llm):
 # -- deployment settings ---------------------------------------------------------------------------
 
 
-def test_settings_read_secret_files(tmp_path):
+def test_settings_read_secret_files(tmp_path, monkeypatch):
+    # Environment variables win over secret files; make sure none are set here.
+    for name in ("ORCH_API_TOKENS", "ORCH_DATABASE_PASSWORD", "ORCH_DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
     (tmp_path / "orch_api_tokens").write_text("ops:from-a-secret-file-0123\n")
     (tmp_path / "orch_database_password").write_text("p@ss/word")
     settings = Settings(
@@ -197,7 +200,7 @@ def test_settings_read_secret_files(tmp_path):
         _env_file=None,
         database_url="postgresql+psycopg://orchestrator@db:5432/orchestrator",
     )
-    assert settings.api_tokens == "ops:from-a-secret-file-0123"
+    assert settings.api_tokens == "ops:from-a-secret-file-0123", "secret file not read"
     # The password is applied to the URL, escaped, without being written in the URL setting.
     assert settings.database_dsn == (
         "postgresql+psycopg://orchestrator:p%40ss%2Fword@db:5432/orchestrator"
