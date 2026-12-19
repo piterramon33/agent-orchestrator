@@ -16,13 +16,20 @@ from enum import StrEnum
 from typing import Any, get_type_hints
 
 from anthropic import transform_schema
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 
 class RiskLevel(StrEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+
+
+class ToolInput(BaseModel):
+    """Base for tool input models: unknown arguments are an error, not silently dropped (a
+    reviewer's edited arguments with a misspelt field must not lose that field quietly)."""
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class ToolError(Exception):

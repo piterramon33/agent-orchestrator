@@ -47,6 +47,14 @@ docker compose -f deploy/compose.prod.yml restart api worker
 Non-secret settings (model, budgets, approval expiry, webhook URL) go in
 `deploy/orchestrator.env`; copy `orchestrator.env.example` to start.
 
+### Sending email
+
+Out of the box, `send_email` writes each approved email to the outbox in the workspace volume
+and sends nothing. To send for real, set `ORCH_EMAIL_MODE=smtp` and the `ORCH_SMTP_*` settings
+in `deploy/orchestrator.env`, put the SMTP password in `deploy/secrets/orch_smtp_password`, and
+restart the API and worker. Consider `ORCH_EMAIL_ALLOWED_DOMAINS` too: every email still needs a
+reviewer's approval, but the allow-list holds even if a reviewer slips.
+
 ## Updating
 
 Update when no run is executing: the worker gives a running task two minutes to finish, and a

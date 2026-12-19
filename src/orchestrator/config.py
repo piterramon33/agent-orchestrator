@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     celery_result_backend: str = "redis://localhost:6379/2"
 
     workspace_dir: str = "./workspace"
+    # read_file and write_file refuse files larger than this.
+    max_file_bytes: int = 1_000_000
     memory_ttl_seconds: int = 7 * 24 * 3600
 
     # API auth: comma-separated "name:token[:roles]" entries, e.g. "alice:s3cret,bob:0ther".
@@ -57,6 +59,29 @@ class Settings(BaseSettings):
     approval_webhook_secret: str = ""
     # Public address of this API, used for links in notifications.
     public_base_url: str = "http://localhost:8000"
+
+    # send_email: "outbox" writes each email as an .eml file under <workspace>/outbox and sends
+    # nothing; "smtp" sends it through smtp_host. Every call needs a human's approval either way.
+    email_mode: str = "outbox"
+    # Comma-separated recipient domains (subdomains included). Empty: any domain.
+    email_allowed_domains: str = ""
+    smtp_host: str = ""
+    smtp_port: int = 587
+    # "starttls" (port 587), "ssl" (port 465) or "none" (a local relay only).
+    smtp_security: str = "starttls"
+    smtp_username: str = ""
+    smtp_password: str = ""
+    # The From address: a plain address such as agent@example.com.
+    smtp_from: str = ""
+    smtp_timeout_seconds: float = 30
+
+    # http_get: comma-separated hosts it may fetch (subdomains included). Empty: any public host.
+    http_allowed_hosts: str = ""
+    # Let http_get reach loopback and private addresses. Tests and trusted networks only.
+    http_allow_private: bool = False
+    http_timeout_seconds: float = 15
+    http_max_bytes: int = 2_000_000
+    http_max_chars: int = 20_000
 
     # Logging: "text" for people, "json" for log collectors (one JSON object per line).
     log_format: str = "text"

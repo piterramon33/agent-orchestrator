@@ -36,6 +36,15 @@ write orch_metrics_token "$(random)"
 # One person who starts runs and one who approves them: no one approves their own runs.
 write orch_api_tokens "admin:$(random):submit,reviewer:$(random):approve"
 
+# Only needed when send_email sends over SMTP with a login: put the password in this file.
+if [ ! -e "$dir/orch_smtp_password" ]; then
+	(umask 022 && : >"$dir/orch_smtp_password")
+	chmod 644 "$dir/orch_smtp_password"
+	echo "created  secrets/orch_smtp_password (empty: fill it in to send email over SMTP)"
+else
+	echo "kept     secrets/orch_smtp_password"
+fi
+
 if [ ! -s "$dir/orch_anthropic_api_key" ]; then
 	printf 'Claude API key (input hidden, empty to skip): '
 	stty -echo 2>/dev/null || true

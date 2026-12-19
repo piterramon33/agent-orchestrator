@@ -63,16 +63,25 @@ The integration tests are skipped unless `ORCH_INTEGRATION=1` is set, which the 
 (`ScriptedLLM.structured(...)`, `.tool_call(...)`, `.say(...)`) and assert on the step log and run
 status. A test that needs network access or an API key will not be merged.
 
-**Tools.** One function per tool, one Pydantic model as its only argument, a docstring that tells
-Claude when to use it, and an honest risk level:
+**Tools.** One function per tool, one `ToolInput` model (a Pydantic model that refuses unknown
+arguments) as its only argument, a docstring that tells Claude when to use it, and an honest
+risk level:
 
 - `LOW`: read-only or trivially reversible;
-- `MEDIUM`: changes local state the user owns (files in the workspace);
+- `MEDIUM`: changes local state the user owns (files in the workspace), or reads from outside
+  in a way that could carry data out (`http_get`);
 - `HIGH`: anything that leaves the system or is hard to undo (sending messages, payments,
   deleting data). High-risk tools always stop for human approval.
 
 Raise `ToolError` for failures Claude should see and recover from; don't return error strings.
-Add a test for the schema, a valid call and at least one rejected input.
+If a tool cannot tell whether its side effect happened (a connection lost mid-send), raise any
+other exception instead: the run fails and the tool ledger makes sure it is never repeated.
+
+Each tool gets a test file in `tests/tools/` covering a valid call, rejected inputs and its
+failures; `test_coverage.py` fails for a tool with none. Tests never touch the real network or a
+real mail server: use a local server (see `tests/tools/fake_smtp.py` and the HTTP server in
+`test_http_get.py`), and note that `tests/conftest.py` resets the tool settings so a developer's
+`.env` cannot switch on real email.
 
 **Graph changes.** Keep these properties, which the tests rely on:
 

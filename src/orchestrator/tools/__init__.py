@@ -2,6 +2,7 @@ from orchestrator.tools.builtin import default_registry, register_builtin_tools
 from orchestrator.tools.registry import (
     RiskLevel,
     ToolError,
+    ToolInput,
     ToolRegistry,
     ToolResult,
     ToolSpec,
@@ -11,6 +12,7 @@ from orchestrator.tools.registry import (
 __all__ = [
     "RiskLevel",
     "ToolError",
+    "ToolInput",
     "ToolRegistry",
     "ToolResult",
     "ToolSpec",

@@ -11,10 +11,31 @@ from orchestrator.memory import InMemoryMemory
 from orchestrator.runner import Orchestrator
 from orchestrator.tools import default_registry
 
+TOOL_DEFAULTS = {
+    "ORCH_EMAIL_MODE": "outbox",
+    "ORCH_EMAIL_ALLOWED_DOMAINS": "",
+    "ORCH_SMTP_HOST": "",
+    "ORCH_SMTP_PORT": "587",
+    "ORCH_SMTP_SECURITY": "starttls",
+    "ORCH_SMTP_USERNAME": "",
+    "ORCH_SMTP_PASSWORD": "",
+    "ORCH_SMTP_FROM": "",
+    "ORCH_HTTP_ALLOWED_HOSTS": "",
+    "ORCH_HTTP_ALLOW_PRIVATE": "false",
+    "ORCH_HTTP_TIMEOUT_SECONDS": "15",
+    "ORCH_HTTP_MAX_BYTES": "2000000",
+    "ORCH_HTTP_MAX_CHARS": "20000",
+    "ORCH_MAX_FILE_BYTES": "1000000",
+}
+
 
 @pytest.fixture(autouse=True)
 def _workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCH_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    # Environment variables win over .env, so whatever a developer's .env says, tests never
+    # send real email or reach the network unless a test asks for it.
+    for name, value in TOOL_DEFAULTS.items():
+        monkeypatch.setenv(name, value)
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

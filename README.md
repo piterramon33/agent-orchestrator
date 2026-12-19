@@ -139,13 +139,33 @@ Also `budget_exceeded`, `expired` (nobody decided in time), and `cancelling` →
 - **Status changes are atomic.** Two approvals at once queue one resume, and a worker that
   finishes late never overwrites a cancellation or an expiry.
 
+## Tools
+
+| Tool | Risk | What it does |
+|---|---|---|
+| `calculator` | low | Arithmetic (`+ - * / // % **`). Results over about 3,000 digits are refused, so `9 ** 9 ** 9` cannot hang a worker. |
+| `current_time` | low | The current UTC time, ISO 8601. |
+| `read_file` | low | Reads a UTF-8 file inside `ORCH_WORKSPACE_DIR`, up to `ORCH_MAX_FILE_BYTES` (1 MB). Paths and symlinks that lead outside are refused. |
+| `write_file` | medium | Writes a UTF-8 file inside the workspace, same limits. |
+| `http_get` | medium | Fetches a public web page or API response and returns it as text (HTML reduced to its visible text, cut at `ORCH_HTTP_MAX_CHARS`). Loopback, private, link-local and cloud-metadata addresses are refused, every redirect is checked again, and the connection goes to the address that was checked. `ORCH_HTTP_ALLOWED_HOSTS` limits it to a list of hosts. |
+| `send_email` | **high** | One plain-text email to one recipient, after a reviewer approves it. In `outbox` mode (the default) it is written to `<workspace>/outbox` and nothing is sent; in `smtp` mode it goes through `ORCH_SMTP_HOST`. `ORCH_EMAIL_ALLOWED_DOMAINS` limits recipients. |
+
+A failure Claude can act on (a bad path, a refused URL, a recipient the mail server rejected)
+comes back to it as an error result and the run carries on. One failure is different: if the
+connection to the mail server breaks after the message was handed over, nobody knows whether
+it was sent. Then the run fails instead, and because the call was recorded as started but not
+finished, approving or replaying it later never sends it a second time.
+
+`http_get` needs no approval but is not harmless: a URL can carry data out of the system. If the
+agent can read anything sensitive, set `ORCH_HTTP_ALLOWED_HOSTS`.
+
 ## Adding a tool
 
 ```python
-from pydantic import BaseModel, Field
-from orchestrator.tools import RiskLevel, ToolError
+from pydantic import Field
+from orchestrator.tools import RiskLevel, ToolError, ToolInput
 
-class RefundInput(BaseModel):
+class RefundInput(ToolInput):          # a Pydantic model that refuses unknown arguments
     order_id: str = Field(description="Order to refund.")
     amount_cents: int
 
@@ -161,6 +181,10 @@ The function's docstring is the tool description, its Pydantic model is the sche
 `strict: true`), and inputs are validated before the function is called. Whether a call needs
 approval comes from the registered risk level, not from the model. `ApprovalPolicy` takes a
 threshold if you also want approval for `MEDIUM` tools.
+
+Give every tool a test file under [`tests/tools/`](tests/tools/) that covers its normal use,
+its argument checks and its failures. `tests/tools/test_coverage.py` fails for a registered tool
+no test file mentions, and checks every tool's schema is strict.
 
 ## How the pieces fit
 

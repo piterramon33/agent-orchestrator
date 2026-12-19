@@ -1,4 +1,8 @@
-"""Example tools. Replace or extend these with your own; each one is one typed function."""
+"""The built-in tools. Replace or extend these with your own; each one is one typed function.
+
+Every tool here has its own test file under tests/tools/, and tests/tools/test_coverage.py fails
+if a registered tool has none.
+"""
 
 from __future__ import annotations
 
@@ -7,38 +11,39 @@ import operator
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from orchestrator.config import get_settings
-from orchestrator.tools.registry import RiskLevel, ToolError, ToolRegistry
+from orchestrator.tools import mail, web
+from orchestrator.tools.mail import SendEmailInput
+from orchestrator.tools.registry import RiskLevel, ToolError, ToolInput, ToolRegistry
+from orchestrator.tools.web import HttpGetInput
+
+__all__ = ["HttpGetInput", "SendEmailInput", "default_registry", "register_builtin_tools"]
 
 # --- input schemas -----------------------------------------------------------------------------
 
 
-class CalculatorInput(BaseModel):
-    expression: str = Field(description="Arithmetic expression, e.g. '(3 + 4) * 2 / 7'.")
+class CalculatorInput(ToolInput):
+    expression: str = Field(
+        description="Arithmetic expression, e.g. '(3 + 4) * 2 / 7'.", max_length=500
+    )
 
 
-class NowInput(BaseModel):
+class NowInput(ToolInput):
     pass
 
 
-class ReadFileInput(BaseModel):
+class ReadFileInput(ToolInput):
     path: str = Field(description="Path relative to the agent workspace.")
 
 
-class WriteFileInput(BaseModel):
+class WriteFileInput(ToolInput):
     path: str = Field(description="Path relative to the agent workspace.")
     content: str = Field(description="Full text to write. Overwrites the file.")
 
 
-class SendEmailInput(BaseModel):
-    to: str = Field(description="Recipient email address.")
-    subject: str
-    body: str
-
-
-# --- helpers -----------------------------------------------------------------------------------
+# --- calculator --------------------------------------------------------------------------------
 
 _OPS = {
     ast.Add: operator.add,
@@ -51,22 +56,62 @@ _OPS = {
     ast.USub: operator.neg,
     ast.UAdd: operator.pos,
 }
+# Results past this many bits (about 3,000 digits) are refused: `9 ** 9 ** 9` would otherwise
+# keep a worker busy for hours.
+MAX_RESULT_BITS = 10_000
 
 
-def _eval(node: ast.AST) -> float:
+def _check_size(value: int | float) -> int | float:
+    if isinstance(value, int) and value.bit_length() > MAX_RESULT_BITS:
+        raise ToolError("result too large")
+    return value
+
+
+def _eval(node: ast.AST) -> int | float:
     if isinstance(node, ast.Expression):
         return _eval(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, int | float):
-        return node.value
+    if (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int | float)
+        and not isinstance(node.value, bool)
+    ):
+        return _check_size(node.value)
     if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
-        return _OPS[type(node.op)](_eval(node.left), _eval(node.right))
+        left, right = _eval(node.left), _eval(node.right)
+        if isinstance(node.op, ast.Pow) and isinstance(left, int) and isinstance(right, int):
+            if right > 0 and max(left.bit_length(), 1) * right > MAX_RESULT_BITS * 2:
+                raise ToolError("result too large")
+        return _check_size(_OPS[type(node.op)](left, right))
     if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
         return _OPS[type(node.op)](_eval(node.operand))
     raise ToolError(f"unsupported expression element: {ast.dump(node)[:60]}")
 
 
+def calculate(expression: str) -> str:
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError as exc:
+        raise ToolError(f"not a valid expression: {exc.msg}") from exc
+    try:
+        result = _eval(tree)
+    except ZeroDivisionError as exc:
+        raise ToolError("division by zero") from exc
+    except (OverflowError, MemoryError, ValueError) as exc:
+        raise ToolError("result too large") from exc
+    if isinstance(result, complex):  # (-8) ** 0.5
+        raise ToolError("the result is not a real number")
+    return str(result)
+
+
+# --- workspace files ---------------------------------------------------------------------------
+
+
+def _workspace_root() -> Path:
+    return Path(get_settings().workspace_dir).resolve()
+
+
 def _workspace_path(relative: str) -> Path:
-    root = Path(get_settings().workspace_dir).resolve()
+    root = _workspace_root()
     target = (root / relative).resolve()
     if not target.is_relative_to(root):
         raise ToolError(f"path {relative!r} escapes the workspace")
@@ -81,14 +126,7 @@ def register_builtin_tools(registry: ToolRegistry) -> ToolRegistry:
     def calculator(args: CalculatorInput) -> str:
         """Evaluate an arithmetic expression (+ - * / // % ** and parentheses). Use it for any
         arithmetic instead of computing in your head."""
-        try:
-            tree = ast.parse(args.expression, mode="eval")
-        except SyntaxError as exc:
-            raise ToolError(f"not a valid expression: {exc.msg}") from exc
-        try:
-            return str(_eval(tree))
-        except ZeroDivisionError as exc:
-            raise ToolError("division by zero") from exc
+        return calculate(args.expression)
 
     @registry.register(risk=RiskLevel.LOW)
     def current_time(args: NowInput) -> str:
@@ -101,27 +139,41 @@ def register_builtin_tools(registry: ToolRegistry) -> ToolRegistry:
         path = _workspace_path(args.path)
         if not path.is_file():
             raise ToolError(f"no such file: {args.path}")
-        return path.read_text(encoding="utf-8")
+        limit = get_settings().max_file_bytes
+        if path.stat().st_size > limit:
+            raise ToolError(f"{args.path} is larger than {limit} bytes")
+        try:
+            return path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ToolError(f"{args.path} is not UTF-8 text") from exc
 
     @registry.register(risk=RiskLevel.MEDIUM)
     def write_file(args: WriteFileInput) -> str:
         """Create or overwrite a UTF-8 text file in the agent workspace."""
         path = _workspace_path(args.path)
+        if path == _workspace_root() or path.is_dir():
+            raise ToolError(f"{args.path} is a directory")
+        data = args.content.encode("utf-8")
+        limit = get_settings().max_file_bytes
+        if len(data) > limit:
+            raise ToolError(f"content is larger than {limit} bytes")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(args.content, encoding="utf-8")
+        path.write_bytes(data)
         return f"wrote {len(args.content)} characters to {args.path}"
+
+    @registry.register(risk=RiskLevel.MEDIUM)
+    def http_get(args: HttpGetInput) -> str:
+        """Fetch a public web page or API response over HTTP(S) and return it as text (HTML is
+        reduced to its visible text; long responses are cut). Only public internet addresses
+        can be reached, and only text responses are read."""
+        return web.http_get(args.url, get_settings())
 
     @registry.register(risk=RiskLevel.HIGH)
     def send_email(args: SendEmailInput) -> str:
-        """Send an email on the user's behalf. High risk: a human must approve every call.
-        (Demo implementation: records the email in the workspace outbox instead of sending.)"""
-        outbox = _workspace_path("outbox")
-        outbox.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
-        (outbox / f"{stamp}.eml").write_text(
-            f"To: {args.to}\nSubject: {args.subject}\n\n{args.body}\n", encoding="utf-8"
-        )
-        return f"email to {args.to} queued in outbox"
+        """Send a plain-text email to one recipient. High risk: a human must approve every call
+        before it runs. Depending on the deployment it is sent over SMTP or only written to the
+        outbox; the result says which."""
+        return mail.send_email(args, get_settings(), _workspace_root())
 
     return registry
 

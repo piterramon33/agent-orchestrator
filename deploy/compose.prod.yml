@@ -32,6 +32,7 @@ x-app: &app
     - orch_api_tokens
     - orch_anthropic_api_key
     - orch_metrics_token
+    - orch_smtp_password
     - source: postgres_password
       target: orch_database_password
   volumes:
@@ -140,6 +141,8 @@ secrets:
     file: ./secrets/orch_anthropic_api_key
   orch_metrics_token:
     file: ./secrets/orch_metrics_token
+  orch_smtp_password:  # empty unless send_email uses SMTP with a login
+    file: ./secrets/orch_smtp_password
   postgres_password:
     file: ./secrets/postgres_password
 

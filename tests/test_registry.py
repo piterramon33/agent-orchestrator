@@ -74,6 +74,7 @@ def test_builtin_tools(registry):
     assert registry.names() == [
         "calculator",
         "current_time",
+        "http_get",
         "read_file",
         "send_email",
         "write_file",
