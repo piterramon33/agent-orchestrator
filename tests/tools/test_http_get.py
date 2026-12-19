@@ -55,6 +55,19 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(302, b"", "text/plain", Location=query.get("to", ["/text"])[0])
         elif parts.path == "/loop":
             self._send(302, b"", "text/plain", Location="/loop")
+        elif parts.path == "/badcharset":
+            self._send(200, b"plain words", "text/plain; charset=no-such-charset")
+        elif parts.path == "/drip":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            try:
+                for _ in range(20):  # each byte well within the per-read timeout
+                    self.wfile.write(b".")
+                    self.wfile.flush()
+                    time.sleep(0.2)
+            except ConnectionError:
+                pass
         elif parts.path == "/slow":
             time.sleep(2)
             try:
@@ -151,6 +164,32 @@ def test_a_slow_server_times_out(registry, server, local, monkeypatch):
     _settings(monkeypatch, http_timeout_seconds="0.3")
     result = _get(registry, f"{server}/slow")
     assert not result.ok and result.content.startswith("timed out")
+
+
+def test_a_server_that_trickles_bytes_hits_the_overall_deadline(
+    registry, server, local, monkeypatch
+):
+    _settings(monkeypatch, http_timeout_seconds="1")
+    start = time.monotonic()
+    result = _get(registry, f"{server}/drip")
+    assert not result.ok and "took longer than" in result.content
+    assert time.monotonic() - start < 3  # not the 4 s the server would take
+
+
+def test_an_unknown_charset_falls_back_to_utf8(registry, server, local):
+    result = _get(registry, f"{server}/badcharset")
+    assert result.ok and result.content.endswith("plain words")
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["http://[not-an-ip/x", "http://exa mple.com/", "http://example.com:99999/"],
+)
+def test_a_redirect_to_a_malformed_url_is_an_error_not_a_crash(
+    registry, server, local, location
+):
+    result = _get(registry, f"{server}/redirect?to={location}")
+    assert not result.ok  # a ToolResult, not an exception that fails the run
 
 
 def test_connects_to_the_checked_address_and_keeps_the_host_name(

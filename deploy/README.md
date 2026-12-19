@@ -64,8 +64,12 @@ continues. Runs waiting for approval are not affected.
 ```bash
 curl -s "https://your.domain/runs?status=running" -H "authorization: Bearer $TOKEN"   # want []
 git pull
+sh deploy/init-secrets.sh        # creates any secret file a new version needs; keeps the rest
 docker compose -f deploy/compose.prod.yml up -d --build
 ```
+
+Run `init-secrets.sh` after every pull: when a version adds a secret (as the SMTP password
+did), Compose refuses to start until its file exists. The script never touches existing files.
 
 Database migrations run when the new containers start. A run that was cut off continues on
 its own once its task is re-delivered; if it shows as `failed` instead, continue it from its last

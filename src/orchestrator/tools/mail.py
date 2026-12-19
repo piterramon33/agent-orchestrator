@@ -19,6 +19,7 @@ Failures come back in one of two ways, and the difference matters:
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import smtplib
 import ssl
@@ -92,7 +93,8 @@ def build_message(args: SendEmailInput, sender: str) -> EmailMessage:
     msg["Subject"] = args.subject
     msg["Date"] = formatdate(localtime=False, usegmt=True)
     msg["Message-ID"] = make_msgid(domain=_domain(sender) if "@" in sender else None)
-    msg.set_content(args.body)
+    # Quoted-printable keeps the message 7-bit ASCII, which every SMTP server accepts.
+    msg.set_content(args.body, cte="quoted-printable")
     return msg
 
 
@@ -125,6 +127,11 @@ def _over_smtp(args: SendEmailInput, settings: Settings) -> str:
     security = settings.smtp_security.strip().lower()
     if security not in {"starttls", "ssl", "none"}:
         raise ToolError("not sent: ORCH_SMTP_SECURITY must be starttls, ssl or none")
+    if security == "none" and settings.smtp_username and not _is_loopback(settings.smtp_host):
+        raise ToolError(
+            "not sent: refusing to log in without TLS (the password would travel in clear); "
+            "set ORCH_SMTP_SECURITY to starttls or ssl"
+        )
     msg = build_message(args, settings.smtp_from)
     context = ssl.create_default_context()
     timeout = settings.smtp_timeout_seconds
@@ -166,9 +173,10 @@ def _over_smtp(args: SendEmailInput, settings: Settings) -> str:
             ) from exc
         except (OSError, smtplib.SMTPException) as exc:
             # The message may have reached the server before the connection broke.
+            # No address here: this message ends up in the logs.
             raise EmailOutcomeUnknown(
-                f"the connection to the mail server failed while sending to {args.to} "
-                f"({_reason(exc)}); the email may or may not have been sent"
+                f"the connection to the mail server failed while sending ({_reason(exc)}); "
+                "the email may or may not have been sent"
             ) from exc
     finally:
         try:
@@ -177,6 +185,16 @@ def _over_smtp(args: SendEmailInput, settings: Settings) -> str:
             pass
         conn.close()
     return f"email sent to {args.to} (Message-ID {msg['Message-ID']})"
+
+
+def _is_loopback(host: str) -> bool:
+    """A relay on this machine: a password sent to it without TLS never leaves the host."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _reason(exc: BaseException) -> str:

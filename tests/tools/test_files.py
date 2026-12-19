@@ -89,6 +89,17 @@ def test_a_symlink_out_of_the_workspace_is_not_followed(registry, tmp_path):
     assert secret.read_text() == "do not read"
 
 
+BAD_NAMES = ["bad\x00name.txt"]
+if os.name == "nt":
+    BAD_NAMES += ["CON", "aux.txt", "what?.txt"]
+
+
+@pytest.mark.parametrize("path", BAD_NAMES)
+def test_unusable_names_are_errors_not_crashes(registry, path):
+    for result in (_read(registry, path), _write(registry, path, "x")):
+        assert not result.ok  # a ToolResult, not an exception that fails the run
+
+
 def test_size_limits(registry, monkeypatch):
     monkeypatch.setenv("ORCH_MAX_FILE_BYTES", "10")
     get_settings.cache_clear()

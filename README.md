@@ -148,7 +148,7 @@ Also `budget_exceeded`, `expired` (nobody decided in time), and `cancelling` →
 | `read_file` | low | Reads a UTF-8 file inside `ORCH_WORKSPACE_DIR`, up to `ORCH_MAX_FILE_BYTES` (1 MB). Paths and symlinks that lead outside are refused. |
 | `write_file` | medium | Writes a UTF-8 file inside the workspace, same limits. |
 | `http_get` | medium | Fetches a public web page or API response and returns it as text (HTML reduced to its visible text, cut at `ORCH_HTTP_MAX_CHARS`). Loopback, private, link-local and cloud-metadata addresses are refused, every redirect is checked again, and the connection goes to the address that was checked. `ORCH_HTTP_ALLOWED_HOSTS` limits it to a list of hosts. |
-| `send_email` | **high** | One plain-text email to one recipient, after a reviewer approves it. In `outbox` mode (the default) it is written to `<workspace>/outbox` and nothing is sent; in `smtp` mode it goes through `ORCH_SMTP_HOST`. `ORCH_EMAIL_ALLOWED_DOMAINS` limits recipients. |
+| `send_email` | **high** | One plain-text email to one recipient, after a reviewer approves it. In `outbox` mode (the default) it is written to `<workspace>/outbox` and nothing is sent; in `smtp` mode it goes through `ORCH_SMTP_HOST`. `ORCH_EMAIL_ALLOWED_DOMAINS` limits recipients. A login is only sent over TLS (or to a relay on the same machine). |
 
 A failure Claude can act on (a bad path, a refused URL, a recipient the mail server rejected)
 comes back to it as an error result and the run carries on. One failure is different: if the

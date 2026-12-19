@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -90,7 +91,10 @@ def resolve_public(host: str, port: int, allow_private: bool) -> str:
 
 
 def _check_url(url: str, settings: Settings) -> tuple[httpx.URL, str]:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise ToolError(f"refused: {url!r} is not a valid URL") from exc
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ToolError(f"refused: {url} is not an http(s) URL")
     if parts.username or parts.password:
@@ -105,28 +109,37 @@ def _check_url(url: str, settings: Settings) -> tuple[httpx.URL, str]:
     except ValueError as exc:
         raise ToolError(f"refused: {url} has an invalid port") from exc
     address = resolve_public(host, port, settings.http_allow_private)
-    return httpx.URL(url), address
+    try:
+        return httpx.URL(url), address
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise ToolError(f"refused: {url!r} is not a valid URL") from exc
 
 
 # --- fetching ----------------------------------------------------------------------------------
 
 
 def http_get(url: str, settings: Settings) -> str:
+    # Each network operation gets the timeout, and the whole fetch (redirects and reading the
+    # body included) gets the same budget: a server that trickles bytes cannot hold a worker.
     timeout = httpx.Timeout(settings.http_timeout_seconds)
+    deadline = time.monotonic() + settings.http_timeout_seconds
     with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
         for _ in range(MAX_REDIRECTS + 1):
+            _check_deadline(deadline, url, settings)
             target, address = _check_url(url, settings)
-            pinned = target.copy_with(host=address)
-            request = client.build_request(
-                "GET",
-                pinned,
-                headers={
-                    "Host": target.netloc.decode("ascii"),
-                    "User-Agent": USER_AGENT,
-                    "Accept": "text/html, text/plain, application/json;q=0.9, */*;q=0.1",
-                },
-                extensions={"sni_hostname": target.raw_host.decode("ascii")},
-            )
+            try:
+                request = client.build_request(
+                    "GET",
+                    target.copy_with(host=address),
+                    headers={
+                        "Host": target.netloc.decode("ascii"),
+                        "User-Agent": USER_AGENT,
+                        "Accept": "text/html, text/plain, application/json;q=0.9, */*;q=0.1",
+                    },
+                    extensions={"sni_hostname": target.raw_host.decode("ascii")},
+                )
+            except (httpx.InvalidURL, ValueError, UnicodeError) as exc:
+                raise ToolError(f"refused: {url!r} is not a valid URL") from exc
             try:
                 response = client.send(request, stream=True)
             except httpx.TimeoutException as exc:
@@ -138,15 +151,23 @@ def http_get(url: str, settings: Settings) -> str:
                     location = response.headers.get("location", "")
                     if not location:
                         raise ToolError(f"{url} redirected without a Location header")
-                    url = urljoin(url, location)
+                    try:
+                        url = urljoin(url, location)
+                    except ValueError as exc:
+                        raise ToolError(f"{url} redirected to an invalid URL") from exc
                     continue
-                return _read(url, response, settings)
+                return _read(url, response, settings, deadline)
             finally:
                 response.close()
     raise ToolError(f"refused: more than {MAX_REDIRECTS} redirects")
 
 
-def _read(url: str, response: httpx.Response, settings: Settings) -> str:
+def _check_deadline(deadline: float, url: str, settings: Settings) -> None:
+    if time.monotonic() > deadline:
+        raise ToolError(f"timed out: {url} took longer than {settings.http_timeout_seconds}s")
+
+
+def _read(url: str, response: httpx.Response, settings: Settings, deadline: float) -> str:
     if response.status_code >= 400:
         raise ToolError(f"{url} answered HTTP {response.status_code}")
     content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -159,6 +180,7 @@ def _read(url: str, response: httpx.Response, settings: Settings) -> str:
     truncated = False
     try:
         for chunk in response.iter_bytes():
+            _check_deadline(deadline, url, settings)
             body.extend(chunk)
             if len(body) > settings.http_max_bytes:
                 del body[settings.http_max_bytes :]
@@ -169,7 +191,10 @@ def _read(url: str, response: httpx.Response, settings: Settings) -> str:
     except httpx.HTTPError as exc:
         raise ToolError(f"could not read {url} ({type(exc).__name__})") from exc
 
-    text = bytes(body).decode(response.encoding or "utf-8", errors="replace")
+    try:
+        text = bytes(body).decode(response.encoding or "utf-8", errors="replace")
+    except LookupError:  # a charset Python does not know
+        text = bytes(body).decode("utf-8", errors="replace")
     if content_type in {"text/html", "application/xhtml+xml"} or (
         not content_type and text.lstrip()[:15].lower().startswith(("<!doctype html", "<html"))
     ):

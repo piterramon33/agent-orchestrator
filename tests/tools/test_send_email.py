@@ -143,6 +143,27 @@ def test_smtp_login_uses_the_configured_credentials(registry, smtp, monkeypatch)
     assert server.logins == [("agent", "app-password-123")]
 
 
+def test_no_login_without_tls_except_to_a_local_relay(registry, monkeypatch):
+    _settings(
+        monkeypatch,
+        email_mode="smtp",
+        smtp_host="smtp.example.com",
+        smtp_security="none",
+        smtp_username="agent",
+        smtp_password="pw",
+        smtp_from="agent@example.org",
+    )
+    result = registry.execute("send_email", EMAIL)
+    assert not result.ok and "refusing to log in without TLS" in result.content
+
+
+def test_an_unknown_outcome_does_not_put_the_address_in_the_logs(registry, smtp):
+    smtp(drop_after_data=True)
+    with pytest.raises(EmailOutcomeUnknown) as info:
+        registry.execute("send_email", EMAIL)
+    assert "ops@example.com" not in str(info.value)
+
+
 def test_smtp_mode_without_a_host_is_not_configured(registry, monkeypatch):
     _settings(monkeypatch, email_mode="smtp", smtp_host="", smtp_from="agent@example.org")
     result = registry.execute("send_email", EMAIL)

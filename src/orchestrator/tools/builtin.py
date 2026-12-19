@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import operator
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -110,9 +111,26 @@ def _workspace_root() -> Path:
     return Path(get_settings().workspace_dir).resolve()
 
 
+# Device names Windows treats specially in any folder: writing "CON" goes to the console.
+_WINDOWS_RESERVED = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10)),
+    *(f"COM{c}" for c in "\u00b9\u00b2\u00b3"), *(f"LPT{c}" for c in "\u00b9\u00b2\u00b3"),
+}
+
+
 def _workspace_path(relative: str) -> Path:
+    if "\x00" in relative:
+        raise ToolError(f"{relative!r} is not a usable path")
+    if os.name == "nt":
+        for part in Path(relative).parts:
+            if part.split(".")[0].rstrip(" ").upper() in _WINDOWS_RESERVED:
+                raise ToolError(f"{relative!r} uses a name Windows reserves for devices")
     root = _workspace_root()
-    target = (root / relative).resolve()
+    try:
+        target = (root / relative).resolve()
+    except (OSError, ValueError) as exc:  # a NUL byte, a name the OS refuses
+        raise ToolError(f"{relative!r} is not a usable path") from exc
     if not target.is_relative_to(root):
         raise ToolError(f"path {relative!r} escapes the workspace")
     return target
@@ -137,15 +155,17 @@ def register_builtin_tools(registry: ToolRegistry) -> ToolRegistry:
     def read_file(args: ReadFileInput) -> str:
         """Read a UTF-8 text file from the agent workspace."""
         path = _workspace_path(args.path)
-        if not path.is_file():
-            raise ToolError(f"no such file: {args.path}")
         limit = get_settings().max_file_bytes
-        if path.stat().st_size > limit:
-            raise ToolError(f"{args.path} is larger than {limit} bytes")
         try:
+            if not path.is_file():
+                raise ToolError(f"no such file: {args.path}")
+            if path.stat().st_size > limit:
+                raise ToolError(f"{args.path} is larger than {limit} bytes")
             return path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
             raise ToolError(f"{args.path} is not UTF-8 text") from exc
+        except (OSError, ValueError) as exc:
+            raise ToolError(f"could not read {args.path} ({type(exc).__name__})") from exc
 
     @registry.register(risk=RiskLevel.MEDIUM)
     def write_file(args: WriteFileInput) -> str:
@@ -157,8 +177,11 @@ def register_builtin_tools(registry: ToolRegistry) -> ToolRegistry:
         limit = get_settings().max_file_bytes
         if len(data) > limit:
             raise ToolError(f"content is larger than {limit} bytes")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        except (OSError, ValueError) as exc:
+            raise ToolError(f"could not write {args.path} ({type(exc).__name__})") from exc
         return f"wrote {len(args.content)} characters to {args.path}"
 
     @registry.register(risk=RiskLevel.MEDIUM)
