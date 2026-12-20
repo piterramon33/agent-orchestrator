@@ -194,8 +194,8 @@ def register_builtin_tools(registry: ToolRegistry) -> ToolRegistry:
     @registry.register(risk=RiskLevel.HIGH)
     def send_email(args: SendEmailInput) -> str:
         """Send a plain-text email to one recipient. High risk: a human must approve every call
-        before it runs. Depending on the deployment it is sent over SMTP or only written to the
-        outbox; the result says which."""
+        before it runs. Depending on the deployment it is sent over SMTP or only saved to a
+        file and never delivered; the result says which, and nothing is left to do after it."""
         return mail.send_email(args, get_settings(), _workspace_root())
 
     return registry

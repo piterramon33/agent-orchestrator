@@ -86,7 +86,10 @@ def test_invalid_arguments_are_refused_before_anything_is_sent(registry, bad):
 def test_outbox_mode_writes_a_complete_message_and_sends_nothing(registry):
     result = registry.execute("send_email", EMAIL)
 
-    assert result.ok and "outbox mode: not sent" in result.content
+    assert result.ok and "outbox mode" in result.content
+    # Claude relays this text: it must not read as delivered, nor as waiting for someone.
+    assert "not delivered and will not be" in result.content
+    assert "no approval, release or other step is pending" in result.content
     [eml] = _outbox()
     msg = message_from_bytes(eml.read_bytes())
     assert msg["To"] == "ops@example.com" and msg["Subject"] == "Weekly report"

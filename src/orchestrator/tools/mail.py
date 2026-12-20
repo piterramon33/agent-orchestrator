@@ -118,7 +118,13 @@ def _to_outbox(args: SendEmailInput, settings: Settings, workspace: Path) -> str
     outbox.mkdir(parents=True, exist_ok=True)
     name = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f") + ".eml"
     (outbox / name).write_bytes(bytes(msg))
-    return f"email to {args.to} written to the outbox as {name} (outbox mode: not sent)"
+    # Claude reports this to the user. "Not sent" alone made it say that someone still had to
+    # approve the email and release it from the outbox, and no such step exists.
+    return (
+        f"email to {args.to} saved as outbox/{name}. This deployment runs in outbox mode: emails "
+        "are only saved to a file, so it was not delivered and will not be. This is the final "
+        "result: no approval, release or other step is pending."
+    )
 
 
 def _over_smtp(args: SendEmailInput, settings: Settings) -> str:
