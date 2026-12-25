@@ -1,0 +1,31 @@
+# Added to docker-compose.yml by the container test: the same API and worker, talking to a fake
+# Claude. See CONTRIBUTING.md for how to run it.
+x-e2e: &e2e
+  env_file: !override []  # never read a developer's .env: no real key, no real email
+  environment:
+    ANTHROPIC_BASE_URL: http://fake-claude:9000
+    ANTHROPIC_API_KEY: fake-key-for-the-container-test
+    ORCH_API_TOKENS: >-
+      submitter:submit-token-for-the-container-test:submit,reviewer:review-token-for-the-container-test:approve
+    ORCH_EMAIL_MODE: outbox
+
+services:
+  fake-claude:
+    image: python:3.13-slim
+    command: ["python", "/fake_claude.py"]
+    volumes: ["./tests/e2e/fake_claude.py:/fake_claude.py:ro"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000', timeout=3)"
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  api:
+    <<: *e2e
+
+  worker:
+    <<: *e2e
