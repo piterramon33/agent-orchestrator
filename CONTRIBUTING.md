@@ -43,6 +43,19 @@ docker compose run --rm --build test     # the same, plus integration tests on R
 The integration tests are skipped unless `ORCH_INTEGRATION=1` is set, which the `test` service in
 `docker-compose.yml` does for you.
 
+CI also builds the images and takes one run through the API and worker containers, with a fake
+Claude (`tests/e2e/`), so it needs no API key. To run the same thing yourself, in a separate
+Compose project so that your own data is left alone (stop the dev stack first; the ports are the
+same):
+
+```bash
+export COMPOSE_PROJECT_NAME=orchestrator-e2e
+export COMPOSE_PATH_SEPARATOR=: COMPOSE_FILE=docker-compose.yml:tests/e2e/compose.yml
+docker compose up -d --build --wait
+python tests/e2e/check.py
+docker compose down --volumes             # deletes only this project's containers and data
+```
+
 ## Where things live
 
 | Area | Files |
