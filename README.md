@@ -5,6 +5,8 @@
 A plan → act → reflect agent built on **LangGraph** and **Claude**, served with **FastAPI**, executed
 by **Celery** workers, with state in **Redis** and an audit/replay log in **Postgres**.
 
+**[Try the interactive demo](https://agentes.pedromramon.com/?lang=en)**: it plays back recorded runs, and you decide whether the agent may send the email.
+
 ![Demo: a run plans, calls a tool, pauses for human approval before sending an email, then finishes; the step log is printed at the end](docs/demo.gif)
 
 <sub>Real output of <code>python examples/demo.py</code>: the actual graph, tool registry, approval gate and step log, with Claude's replies scripted so it runs offline without an API key. Regenerate with <code>python scripts/make_demo_gif.py</code>.</sub>
