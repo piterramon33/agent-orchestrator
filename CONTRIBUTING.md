@@ -56,6 +56,11 @@ python tests/e2e/check.py
 docker compose down --volumes             # deletes only this project's containers and data
 ```
 
+The `real-claude` workflow takes the same route with the real Claude API. It spends tokens, so it
+never runs on a push or a pull request: a maintainer starts it from the Actions tab, after adding an
+`ANTHROPIC_API_KEY` repository secret. The run stops early if it uses 30,000 tokens, and its log is
+public.
+
 ## Where things live
 
 | Area | Files |

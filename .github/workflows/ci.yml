@@ -47,6 +47,8 @@ jobs:
       - run: docker compose build api worker
       - run: docker compose up -d --wait --wait-timeout 240
       - run: python3 tests/e2e/check.py
+      # The script of the manual real-claude workflow, here with the fake Claude: free, and it stays working.
+      - run: python3 tests/e2e/check_real.py
       - name: The approved email is in the worker's outbox
         run: docker compose exec -T worker sh -c 'grep "397.8" /app/workspace/outbox/*.eml'
       - name: Container logs

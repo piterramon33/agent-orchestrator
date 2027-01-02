@@ -1,0 +1,40 @@
+# One run through the real containers with the real Claude API. It spends the tokens of the key in
+# the ANTHROPIC_API_KEY secret, so it only ever starts by hand: Actions > real-claude > Run workflow.
+name: real-claude
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: real-claude
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: docker-compose.yml:tests/e2e/compose.real.yml
+    steps:
+      - name: The API key is set
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Add the ANTHROPIC_API_KEY secret to this repository first."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - run: docker compose build api worker
+      - name: Start the containers
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: docker compose up -d --wait --wait-timeout 240
+      - name: One run with the real Claude
+        run: python3 -u tests/e2e/check_real.py
+      - name: The approved email is in the worker's outbox
+        run: docker compose exec -T worker sh -c 'cat /app/workspace/outbox/*.eml'
+      - name: Container logs
+        if: failure()
+        run: docker compose ps -a; docker compose logs --no-color --tail 200

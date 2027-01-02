@@ -1,0 +1,20 @@
+# Added to docker-compose.yml by the manual "real-claude" workflow: the same API and worker, with
+# the real Claude API. It spends the key owner's tokens. See CONTRIBUTING.md.
+x-tokens: &tokens >-
+  submitter:submit-token-for-the-container-test:submit,reviewer:review-token-for-the-container-test:approve
+
+services:
+  api:
+    env_file: !override []  # never read a developer's .env
+    environment:
+      ORCH_API_TOKENS: *tokens
+
+  worker:
+    env_file: !override []
+    environment:
+      ORCH_API_TOKENS: *tokens
+      ORCH_EMAIL_MODE: outbox
+      # Only the worker calls Claude, so only the worker gets the key.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # Checked before each call to Claude, so a run that goes wrong stops early.
+      ORCH_RUN_TOKEN_BUDGET: "30000"
